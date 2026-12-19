@@ -1,6 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isoToUnixNano, postOtlpTraces, redactLangfuseSecrets } from "../src/otlp.mjs";
+import {
+  buildOtlpSpan,
+  buildOtlpTracesPayload,
+  isoToUnixNano,
+  otlpAttribute,
+  postOtlpTraces,
+  redactLangfuseSecrets,
+  redactOtlpPayloadSecrets,
+} from "../src/otlp.mjs";
 import { OTLP_PATH, reply, startServer } from "./helpers.mjs";
 
 const PUBLIC_KEY = "pk-lf-otlp";
@@ -32,6 +40,25 @@ test("postOtlpTraces POSTs OTLP/HTTP JSON to the Langfuse v4 traces endpoint wit
   assert.equal(req.headers["content-type"], "application/json");
   assert.equal(req.headers["x-langfuse-ingestion-version"], "4");
   assert.deepEqual(req.body, payload);
+});
+
+test("postOtlpTraces redacts the configured keys from whatever payload it is given", async (t) => {
+  const server = await startServer(t);
+  const span = buildOtlpSpan({
+    traceId: "a".repeat(32),
+    spanId: "b".repeat(16),
+    name: `tool ${SECRET_KEY}`,
+    attributes: { "langfuse.observation.input": `${PUBLIC_KEY} ${BASIC_TOKEN}` },
+    status: { code: 2, message: `failed for ${SECRET_KEY}` },
+  });
+
+  await postOtlpTraces(configFor(server), buildOtlpTracesPayload([span]));
+
+  const [req] = server.requests;
+  assertNoSecrets(req.raw, "POST body");
+  const [sent] = req.body.resourceSpans[0].scopeSpans[0].spans;
+  assert.equal(sent.name, "tool [REDACTED]");
+  assert.equal(sent.status.message, "failed for [REDACTED]");
 });
 
 test("postOtlpTraces accepts only an empty body or a clean JSON acknowledgement", async (t) => {
@@ -151,6 +178,44 @@ test("redactLangfuseSecrets removes raw, URI-encoded, base64 and Basic-auth form
     redactLangfuseSecrets(`x ${encodeURIComponent(secret)} y`, { publicKey: "pk-x", secretKey: secret }),
     "x [REDACTED] y",
   );
+});
+
+test("non-empty string arrays become OTLP arrayValues; other arrays stay JSON strings", () => {
+  assert.deepEqual(otlpAttribute("langfuse.trace.tags", ["skill:a", "skill:b"]), {
+    key: "langfuse.trace.tags",
+    value: { arrayValue: { values: [{ stringValue: "skill:a" }, { stringValue: "skill:b" }] } },
+  });
+  assert.deepEqual(otlpAttribute("x", []), { key: "x", value: { stringValue: "[]" } });
+  assert.deepEqual(otlpAttribute("x", ["a", 1]), { key: "x", value: { stringValue: '["a",1]' } });
+});
+
+test("redactOtlpPayloadSecrets redacts attribute strings, names and status messages without touching IDs or its input", () => {
+  const config = { publicKey: PUBLIC_KEY, secretKey: SECRET_KEY };
+  const span = buildOtlpSpan({
+    traceId: "a".repeat(32),
+    spanId: "b".repeat(16),
+    name: `tool_${SECRET_KEY}`,
+    startTime: "2026-12-18T12:00:00Z",
+    attributes: { text: `cat ${SECRET_KEY}`, tags: [`skill:${PUBLIC_KEY}`, "skill:ok"], count: 5 },
+    status: { code: 2, message: `failed with Basic ${BASIC_TOKEN}` },
+  });
+  const payload = buildOtlpTracesPayload([span]);
+  const before = JSON.stringify(payload);
+
+  const redacted = redactOtlpPayloadSecrets(payload, config);
+  assert.equal(JSON.stringify(payload), before, "the input must not be mutated");
+  assertNoSecrets(JSON.stringify(redacted), "redacted payload");
+  const [out] = redacted.resourceSpans[0].scopeSpans[0].spans;
+  assert.equal(out.traceId, span.traceId);
+  assert.equal(out.spanId, span.spanId);
+  assert.equal(out.startTimeUnixNano, span.startTimeUnixNano);
+  assert.equal(out.name, "tool_[REDACTED]");
+  assert.deepEqual(out.attributes, [
+    { key: "text", value: { stringValue: "cat [REDACTED]" } },
+    { key: "tags", value: { arrayValue: { values: [{ stringValue: "skill:[REDACTED]" }, { stringValue: "skill:ok" }] } } },
+    { key: "count", value: { intValue: "5" } },
+  ]);
+  assert.deepEqual(out.status, { code: 2, message: "failed with Basic [REDACTED]" });
 });
 
 test("isoToUnixNano emits uint64 decimal nanoseconds and falls back for invalid or out-of-range input", () => {
