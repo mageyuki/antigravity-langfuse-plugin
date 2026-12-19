@@ -22,6 +22,10 @@ and exports OpenTelemetry spans to Langfuse v4 (`POST /api/public/otel/v1/traces
   and subagent activity without any prompt, response, thinking or tool content.
 - **Your Langfuse keys never end up in spans.** They are redacted from every exported
   attribute, even if a tool read a file that contains them.
+- **Optional release and skill tracking.** Tag every span with a release, either a fixed value
+  or the Langfuse prompt version of your rule file, and report which skills were available to
+  each generation (see [Release](#release) and [Available skills](#available-skills)). Both
+  are off until you configure them.
 
 ## Why a Stop hook?
 
@@ -108,12 +112,22 @@ looking for credentials.
 | `turnSpanName` | `AGY_LANGFUSE_TURN_SPAN_NAME` | `antigravity.turn` | Name of the root span (one per user turn). |
 | `generationName` | `AGY_LANGFUSE_GENERATION_NAME` | `antigravity.generation` | Name of each model-generation span. |
 | `agentName` | `AGY_LANGFUSE_AGENT_NAME` | `antigravity` | Value of `metadata.agent` on all observations. |
-| `timeoutMs` | `AGY_LANGFUSE_TIMEOUT_MS` | `3000` | HTTP timeout in milliseconds (positive integer, at most `8000`; larger values are clamped). |
+| `timeoutMs` | `AGY_LANGFUSE_TIMEOUT_MS` | `3000` | HTTP timeout of the export in milliseconds (positive integer, at most `8000`; larger values are clamped). |
+| `release` | `AGY_LANGFUSE_RELEASE` | none | A fixed release value set on every span (see [Release](#release)). |
+| `releasePrompt` | none | none | `{ "name", "file" }`: use the Langfuse prompt version of a local rule file as the release (see [Release](#release)). |
+| `skillDirs` | `AGY_LANGFUSE_SKILL_DIRS` | none | Directories whose skills are reported as available (see [Available skills](#available-skills)). |
 
-The `8000` ms ceiling applies to the HTTP request to Langfuse only. `hooks.json` gives the
-whole hook 10 seconds, so the cap leaves a 2-second margin for startup, transcript parsing
-and cursor reads and writes. That margin is enough in normal use, but it is not a guarantee:
-a very large transcript or very slow disk could still push the hook past 10 seconds.
+The `8000` ms ceiling applies to the HTTP requests to Langfuse only: the export, plus the
+lookups that `releasePrompt` and `skillDirs` need. Those lookups, together with the local file
+reads they involve, get at most `min(1500, 8000 - timeoutMs)` milliseconds per `Stop`, so
+lookup requests and export together never exceed 8000 ms. With `timeoutMs: 8000` that leaves
+0 ms: no lookup request is made at all, and the plugin only reads its lookup cache and your
+local files, for at most 250 ms. Those 250 ms come on top of the 8000 ms of the export.
+`hooks.json` gives the whole hook 10 seconds, so the cap leaves a margin of 2 seconds (1.75
+seconds with `timeoutMs: 8000` and `releasePrompt` or `skillDirs`) for startup, transcript
+parsing and cursor reads and writes. That margin is enough in normal use, but it is not a
+guarantee: a very large transcript or very slow disk could still push the hook past 10
+seconds.
 
 Boolean environment variables accept `1`, `0`, `true` or `false` (case-insensitive). Any
 other value is reported as an error and nothing is exported, so a typo can never silently
@@ -187,6 +201,21 @@ Match the names your existing Langfuse dashboards or scripts already query:
 }
 ```
 
+### Example: release and available skills
+
+```json
+{
+  "credentialFile": "~/.config/my-tools/langfuse-credentials.json",
+  "releasePrompt": { "name": "my-team/AGENTS", "file": "~/.gemini/config/rules/AGENTS.md" },
+  "skillDirs": ["~/.gemini/config/skills", "~/.gemini/config/plugins/*/skills"]
+}
+```
+
+With this, every span carries a release such as `my-team/AGENTS@7` (version 7 of the
+Langfuse prompt `my-team/AGENTS` has the same text as your rule file), and every generation
+lists the skills found in those directories. [Release](#release) and
+[Available skills](#available-skills) explain the details.
+
 ### Turning it off
 
 Set `AGY_LANGFUSE_ENABLED=0` (checked before anything else is read) or `"enabled": false`
@@ -200,6 +229,178 @@ in the config file.
   so keys never travel unencrypted across a network by accident. To send to another host
   over plain HTTP (for example a self-hosted instance on a trusted private network), set
   `allowInsecureHttp: true` or `AGY_LANGFUSE_ALLOW_INSECURE_HTTP=1`.
+
+## Release
+
+A release tells you which version of your setup produced a trace, so you can compare
+releases in Langfuse. The plugin sets it as `langfuse.release` on **every** span it exports
+(turn, generation, tool and subagent spans), whether `captureIo` is on or off. Without
+`release`, `releasePrompt` or `AGY_LANGFUSE_RELEASE`, no release is sent and nothing below
+applies.
+
+There are two ways to configure it. Setting both `release` and `releasePrompt` in the config
+file is an error.
+
+**A fixed value.** `"release": "my-app@1.2.3"` or `AGY_LANGFUSE_RELEASE=my-app@1.2.3`. The
+value is sent as it is. The environment variable wins over the config file and also replaces
+a configured `releasePrompt`. The plugin deliberately does not read `LANGFUSE_RELEASE`: other
+Langfuse tools on the same machine set that variable for their own releases, and it would
+leak into Antigravity's traces.
+
+**The Langfuse prompt version of a rule file.**
+`"releasePrompt": { "name": "my-team/AGENTS", "file": "~/.gemini/config/rules/AGENTS.md" }`.
+If you keep your rule file's history as versions of a Langfuse text prompt, the plugin works
+out which version the file on disk currently is. `releasePrompt` takes exactly these two
+keys; `file` may start with `~/`, and a relative path is resolved from the config file's
+directory.
+
+A release value and a prompt name must be 1 to 200 UTF-8 bytes (after trimming), without
+control characters or `|`, must not start or end with `/` and must not contain `//`. An empty
+or blank `"release"` is an error like any other invalid value; it does not count as "not set",
+so it never quietly gives way to `releasePrompt`. Leave the key out (or set it to `null`)
+instead.
+
+### How a rule file is matched
+
+On each `Stop` the plugin reads the rule file (it must be a regular file of at most 1 MiB;
+symlinks are followed) and compares it with the prompt's text versions in Langfuse:
+
+- **What is compared.** The SHA-256 of the text after removing a leading byte-order mark,
+  turning CRLF line endings into LF and removing trailing whitespace. Nothing else is
+  changed, so frontmatter is part of the comparison. The file and a prompt version are the
+  same when these hashes are equal.
+- **Which versions.** The newest 50 versions of the prompt named exactly `name`, newest
+  first; the newest one that matches wins. Chat prompts, prompts larger than 1 MiB and
+  prompts that reference other prompts (`@@@langfusePrompt:`) are never treated as a match.
+
+The release and a `releaseStatus` metadata value tell you the outcome:
+
+| `releaseStatus` | `langfuse.release` | Meaning |
+| --- | --- | --- |
+| `matched` | `<name>@<version>` | Langfuse was asked (now or within the last minute) and this is the newest version with the file's text. |
+| `matched_stale` | `<name>@<version>` | The list of versions could not be asked for just now (Langfuse did not answer, or there was no time for lookups), and in the list remembered from earlier this is the newest version with the file's text. Only a version registered since then could change the answer. |
+| `unregistered` | `<name>#<first 12 hex digits of the hash>` | Langfuse was asked and none of the newest 50 versions has this text (or the prompt does not exist). |
+| `unavailable` | `<name>#<first 12 hex digits of the hash>` | It could not be worked out. There is no list of versions, fresh or remembered (Langfuse did not answer in time or returned an error or something unexpected, or the prompt list was too long to search: more than 5 pages of similar names). Or there is a list, but a version in it that had to be compared first could not be: its request failed or returned something unexpected, or the list is a remembered one and that version was never compared. |
+| `unreadable` | not sent | The rule file is missing, not a regular file, or larger than 1 MiB. |
+
+`releaseStatus` is set only on the turn span (as `langfuse.observation.metadata.releaseStatus`
+and `langfuse.trace.metadata.releaseStatus`) and on subagent spans (observation metadata). A
+fixed `release` has no `releaseStatus`.
+
+The release describes the rule file **at the moment of the export**, not at the moment the
+model ran: a turn exported later (after an outage, or when a subagent finishes later) gets the
+release of the file as it is then.
+
+`matched_stale` and `unavailable` differ in what is known. `matched_stale` is a real match
+against a complete, remembered list of versions. `unavailable` means the plugin cannot say
+which version is the newest match: when a newer version could not be compared, an older
+version that is known to match is deliberately **not** reported in its place, because the
+newer one might match too. Such a version is not remembered as "different"; it is asked for
+again on the next `Stop`.
+
+A failed lookup never holds up or fails the export; it only shows as `unavailable` (or as
+`matched_stale` when the remembered list still gives a match). See
+[Lookups and the lookup cache](#lookups-and-the-lookup-cache) for the requests involved.
+
+## Available skills
+
+`"skillDirs": ["~/.gemini/config/skills", "~/.gemini/config/plugins/*/skills"]` (or
+`AGY_LANGFUSE_SKILL_DIRS`, the same paths separated by `:`, or `;` on Windows) makes the
+plugin report which skills were available, as the attribute
+`langfuse.observation.skills_available`. Langfuse uses it to show and link the skills of a
+generation. This is only done when `captureIo` is on, because skill names are content.
+
+- **Where skills are looked for.** A skill is a directory `<skillDir>/<name>/SKILL.md`,
+  directly inside one of the configured directories, where `SKILL.md` is a regular file
+  (symlinked skill directories work) and `<name>` matches
+  `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`. Nothing is searched recursively.
+- **Paths.** `skillDirs` takes 1 to 32 non-empty paths. They may start with `~/`; relative
+  paths in the config file are resolved from the config file's directory, and relative paths
+  in the environment variable from the working directory. A path segment that is exactly `*`
+  stands for every directory at that level (names starting with `.` excluded), in name order.
+  Empty parts of the environment variable (a leading, trailing or doubled separator) are
+  ignored.
+- **Limits.** At most 64 directories after expanding `*`, at most 512 entries read per
+  directory, and at most 100 skills. Directories are taken in the order you list them and
+  skills in name order; when two directories contain the same name, the first one counts.
+  Beyond 100 skills the rest are left out, because Langfuse discards a list with more than
+  100 entries.
+- **The attribute.** A JSON array sorted by name, `[{"name":"my-skill","version":3},{"name":"other_skill"}]`.
+  `version` is present only when the skill's Langfuse version is known. If the JSON would
+  exceed 64 KiB it is not sent at all; it is never cut.
+- **Where it is set.** On every generation span (the conversation's and its subagents'), and
+  on the tool span of each successful `read_file` whose `Path` lies inside an available
+  skill's directory: the path has no `..` segment, exactly one segment that is an available
+  skill name, and that segment comes directly after a segment named `skills`. The tool's
+  arguments are exported unchanged.
+
+### How a skill's version is found
+
+Only for skills whose name Langfuse can hold (lowercase letters, digits and single hyphens,
+at most 64 characters) and that Langfuse lists, the plugin compares the local skill with the
+skill's newest 20 Langfuse versions, newest first:
+
+- A version matches when its **whole set of files** is the same as the local one: the same
+  paths, each with the same `sha256Hash`. A skill whose `SKILL.md` is unchanged but whose
+  helper file differs is therefore not attributed to that version.
+- The local set is built the way a skill is registered: every regular file below the skill
+  directory with a text extension Langfuse accepts for skill files (for example `.md`,
+  `.txt`, `.json`, `.yaml`, `.py`, `.sh`, `.js`, `.ts`) that is valid UTF-8 without NUL
+  characters. Other files are ignored, as are a `.git` directory and every symlink inside
+  the skill directory, whether it points to a file or to a directory (the skill directory
+  itself may be a symlink). A file's hash is the base64 SHA-256 of its UTF-8 text with
+  leading byte-order marks removed; line endings are kept.
+- A skill with more than 200 such files or more than 1,000,000 bytes of their text (UTF-8,
+  leading byte-order marks not counted), or with one that cannot be read, is reported
+  without a version.
+- A version is reported only when every newer version was compared. If a newer version
+  cannot be fetched or comes back as something unexpected, the skill is reported without a
+  version rather than with an older one that matches, and that version is asked for again
+  on the next `Stop`.
+
+Skills that match no version, that Langfuse does not list, or whose version could not be
+checked in time are reported by name only.
+
+## Lookups and the lookup cache
+
+`releasePrompt` and `skillDirs` are the only settings that make the plugin read anything
+from Langfuse. The requests are listed under [Security and privacy](#security-and-privacy).
+
+- **Time limit.** All lookups of one `Stop`, together with the local file reads for them,
+  share one limit of `min(1500, 8000 - timeoutMs)` milliseconds. When that is 0 (with
+  `timeoutMs: 8000`), no lookup request is made: only the cache and local files are used,
+  and reading those is limited to 250 milliseconds, spent in addition to the export's
+  8000. The release and the skill versions are then worked out from the cache alone:
+  whatever the cache cannot answer shows as `unavailable` or as a skill without a version,
+  and a match against a list older than 60 seconds as `matched_stale`. Once the limit
+  has passed, nothing more is done before the export: results gathered so far are used, but
+  the cache is not written, so the next `Stop` asks again.
+- **Never in the way of the export.** Whatever goes wrong (Langfuse down, slow, redirecting
+  or answering with something unexpected, a response over 2 MiB, an unusable cache), the
+  export itself still happens. Lookup problems are not written to stderr; they show up as
+  `releaseStatus` or as a skill without `version`.
+- **Cache.** To avoid asking on every turn, results are kept in
+  `${XDG_STATE_HOME:-~/.local/state}/antigravity-langfuse-plugin/langfuse-lookup/<id>.json`,
+  one file per Langfuse URL and public key (`<id>` is derived from both). The directory has
+  mode `0700` and the file mode `0600`, written atomically. It contains prompt and skill
+  names, version numbers, times and hashes only: never your keys, and never prompt, rule or
+  skill text.
+- **How long results are kept.** The list of versions is asked for again after 60 seconds.
+  What a version contains is remembered until the version disappears from Langfuse; a skill
+  version that was deleted and created again is noticed by its changed creation time. Only
+  proper answers are remembered: a version whose request failed (including "not found" for
+  a version the list names) or came back malformed is asked for again on the next `Stop`.
+  Several `Stop`s running at once may each ask Langfuse; there is no lock, and the last
+  writer's file stays.
+- **An unusable cache is ignored.** A cache file that is a symlink or not a regular file,
+  that belongs to another user, that its group or other users can write to, is larger than
+  1 MiB, is not valid JSON or is dated more than 5 minutes in the future is treated as empty,
+  and the next cache write replaces it with a fresh private file; malformed entries are
+  skipped one by one. A cache
+  directory that is a symlink, belongs to another user or is writable by its group or other
+  users is neither read nor written: the plugin then asks Langfuse on every `Stop` until you
+  fix or remove the directory (`chmod 700`).
+- **Starting over.** Delete the file. It is rebuilt on the next `Stop`.
 
 ## What gets exported
 
@@ -248,7 +449,8 @@ pattern, one level deeper.
 
 Every span has `langfuse.session.id` and `session.id` set to the Antigravity
 `conversationId` of the conversation the user is talking to, so a conversation and all of
-its subagents form one Langfuse session.
+its subagents form one Langfuse session. When a release is configured, every span also has
+`langfuse.release` (see [Release](#release)); it is not repeated in the tables below.
 
 Captured text has a size limit in UTF-8 bytes. Longer text is cut on a character boundary and
 ends with a line `[truncated by antigravity-langfuse-plugin: <n> bytes total]`, where `<n>`
@@ -281,6 +483,7 @@ Turn span attributes:
 | `langfuse.observation.metadata.modelName` | model reported by Antigravity |
 | `langfuse.observation.metadata.workspacePaths` | JSON array of workspace paths |
 | `langfuse.trace.metadata.source` / `.modelName` / `.workspacePaths` | same values on the trace |
+| `langfuse.observation.metadata.releaseStatus`, `langfuse.trace.metadata.releaseStatus` | how the release was determined (only with `releasePrompt`; see [Release](#release)) |
 
 A skill counts as loaded when a successful `read_file` read a path ending in
 `skills/<name>/SKILL.md` (paths containing `..` and unusual names are ignored). Tags are
@@ -303,6 +506,7 @@ Generation span attributes:
 | `langfuse.observation.metadata.truncatedFields` | JSON array of fields Antigravity itself truncated in the transcript, when any (only when `captureIo` is on) |
 | `langfuse.observation.metadata.depth` | subagent nesting depth, 1 to 3 (subagent generations only) |
 | `langfuse.observation.metadata.subagentConversationId` | the subagent's conversation ID (subagent generations only, only when `captureIo` is on) |
+| `langfuse.observation.skills_available` | JSON list of available skills (only with `skillDirs` and when `captureIo` is on; see [Available skills](#available-skills)) |
 
 Tool span attributes:
 
@@ -320,6 +524,7 @@ Tool span attributes:
 | `langfuse.observation.metadata.truncatedFields` | JSON array of fields Antigravity truncated, when any (only when `captureIo` is on) |
 | `langfuse.observation.metadata.invokedConversationId` | ID of the subagent an `invoke_subagent` call started (only when `captureIo` is on) |
 | `langfuse.observation.metadata.depth`, `.subagentConversationId` | as for generations (subagent tool calls only) |
+| `langfuse.observation.skills_available` | the same list as on generations, only on a successful `read_file` inside an available skill's directory (only with `skillDirs` and when `captureIo` is on) |
 
 Tool status, level and error message:
 
@@ -343,6 +548,7 @@ Subagent span attributes:
 | `langfuse.observation.metadata.subagentConversationId`, `.parentConversationId` | the subagent's and its parent's conversation IDs (only when `captureIo` is on) |
 | `langfuse.observation.metadata.role`, `.typeName` | the `Role` and `TypeName` the parent gave `invoke_subagent` (only when `captureIo` is on) |
 | `langfuse.observation.metadata.anchor` | `invoke`, `message` or `fallback`: which parent tool span the work hangs under (only when `captureIo` is on) |
+| `langfuse.observation.metadata.releaseStatus` | how the release was determined (only with `releasePrompt`; see [Release](#release)) |
 
 A subagent span never sets the trace's name, input or output; those always describe the
 user's turn.
@@ -355,8 +561,9 @@ current time, and an end time never precedes its start time.
 ### What `captureIo` controls
 
 With `captureIo: true` (the default) everything in the tables above is sent: prompts,
-replies, thinking, tool names, arguments, results, exit codes and error text, skill names,
-and subagent instructions, replies, roles and conversation IDs.
+replies, thinking, tool names, arguments, results, exit codes and error text, skill names
+(including the list of available skills when `skillDirs` is set), and subagent instructions,
+replies, roles and conversation IDs.
 
 With `captureIo: false` Langfuse receives only timings, model names, token usage, session
 IDs, workspace paths and step numbers, plus:
@@ -369,8 +576,13 @@ IDs, workspace paths and step numbers, plus:
   generations, token usage and anonymous tool spans.
 
 It omits prompts, replies, thinking, tool names, arguments, results, exit codes, error
-text, skill names (no `langfuse.trace.tags`), and subagent instructions, replies, roles and
-conversation IDs.
+text, skill names (no `langfuse.trace.tags` and no `langfuse.observation.skills_available`;
+the `skillDirs` directories are not even read, and no skill is looked up in Langfuse), and
+subagent instructions, replies, roles and conversation IDs.
+
+The release is not conversation content: `langfuse.release` and `releaseStatus` are sent
+with `captureIo: false` too. They consist of the release value or prompt name you configured
+plus a version number or a hash of your rule file.
 
 ### Subagents
 
@@ -472,6 +684,8 @@ deduplicate re-sent spans.
   then cut further, halving the limit until the payload fits, down to just the truncation
   marker (all other values are then cut to 256 bytes as well), so such a span is sent
   shortened instead of blocking the export. Keys are redacted before any of this cutting.
+  At that last step the list of available skills is removed from the span rather than cut,
+  since a cut would leave broken JSON.
 - **Concurrent Stops.** Cursor writes take a lock file next to the cursor
   (`<conversationId>.json.lock`, mode `0600`, holding a token unique to the `Stop` that took
   it). Holding it, the plugin re-reads the cursor and merges: step positions only move
@@ -504,12 +718,33 @@ cursor file.
 
 - **Your Langfuse keys.** The plugin sends the configured public and secret key only in the
   HTTP `Authorization: Basic` header to the configured URL, never in the URL or query
-  parameters. Keys (raw, JSON-escaped, URL-encoded, base64 and the Basic-auth token) are
+  parameters. Keys (raw, JSON-escaped, base64 and the Basic-auth token, each also when it is
+  percent-encoded wholly or in part, with `%2F` and `%2f` treated alike) are
   replaced with `[REDACTED]` in anything the hook logs and in every exported span attribute,
   span name and status message, so they do not reach Langfuse even when a tool read a file
   containing them or they were pasted into a prompt. Text is redacted in full before it is
   cut, both to its size limit and when an oversized span is shrunk to fit 1 MiB, so a key
-  that straddles a cut leaves no fragment behind.
+  that straddles a cut leaves no fragment behind. The same holds for the release and skill
+  settings: a prompt name or skill name that contains a key is never put into a request URL
+  or the lookup cache (the prompt is then not looked up and the release shows the name with
+  `[REDACTED]`; such a skill is not reported), and a fixed `release` is redacted like any
+  other exported value. The lookup cache is not written if its content would contain a key.
+- **Requests to Langfuse.** Besides the export (`POST /api/public/otel/v1/traces`), the
+  plugin sends these read-only requests, and only when the named setting is configured:
+
+  | Setting | Request | Used for |
+  | --- | --- | --- |
+  | `releasePrompt` | `GET /api/public/v2/prompts?name=<name>&page=<n>&limit=100` (at most 5 pages) | the prompt's version numbers |
+  | `releasePrompt` | `GET /api/public/v2/prompts/<name>?version=<n>&resolve=false` | the text of one version, hashed and then discarded |
+  | `skillDirs` (with `captureIo`) | `GET /api/public/skills?page=<n>&limit=100` (at most 10 pages) | each skill's latest version number and creation time |
+  | `skillDirs` (with `captureIo`) | `GET /api/public/skills/<name>?version=<n>` | the file paths and hashes of one version (no file contents) |
+
+  They go to the configured URL with the same Basic authentication, never follow redirects
+  and read at most 2 MiB per response. A list that was fetched is not asked for again for 60
+  seconds, and a version that was compared is not fetched again (see
+  [Lookups and the lookup cache](#lookups-and-the-lookup-cache)). The only things they tell
+  Langfuse are the prompt name and the names of your local skills that Langfuse already
+  lists. Your rule file and skill files are hashed locally and never uploaded by the plugin.
 - **Your conversation content.** With `captureIo: true` (the default), prompts, replies,
   thinking, tool arguments and results (for example the contents of files a tool read and
   command output), error text and subagent instructions are exported as they are, apart
@@ -524,11 +759,15 @@ cursor file.
   names the opened file. These are path checks, not an atomic guarantee against a local user
   who can rename directories inside `<brainDir>` at the same moment. A modified cursor file
   cannot make the plugin read any other conversation or move spans into another trace, and
-  the `logAbsoluteUri` reported by `invoke_subagent` is never used.
-- Error messages never include Langfuse response bodies, config file contents or your
-  stdin payload.
-- The plugin makes no network requests other than the export itself, and none at all when
-  it is disabled or has no credentials.
+  the `logAbsoluteUri` reported by `invoke_subagent` is never used. With `releasePrompt` the
+  plugin also reads the rule file you named, and with `skillDirs` (and `captureIo`) the
+  directories you named and the text files of the skills in them that Langfuse lists. These
+  files are opened without blocking, must be regular files and are read up to 1 MiB each.
+- Error messages never include Langfuse response bodies, config file contents, the values
+  of your release settings or your stdin payload.
+- The plugin makes no network requests other than the export and the lookups listed above,
+  none but the export unless `releasePrompt` or `skillDirs` is configured, and none at all
+  when it is disabled or has no credentials.
 
 ## Troubleshooting
 
@@ -551,6 +790,8 @@ A successful export prints only `{}`. Common messages:
 | `Langfuse OTLP export timed out after 3000ms.` | Raise `timeoutMs` (up to `8000`, the ceiling that keeps the hook inside its 10-second limit). The turns are retried on the next `Stop`. |
 | `Invalid JSON in Langfuse config file ...` | Fix the JSON syntax in the named file. |
 | `Cannot read Langfuse credential file ...` | The configured credential file is missing or unreadable. |
+| `Invalid Langfuse config file ...: "release" must be ...` (or `"releasePrompt..."`, `"skillDirs"`) | Fix the named key; see [Release](#release) and [Available skills](#available-skills) for the allowed values. Nothing is exported until it is fixed. |
+| *(spans show `releaseStatus: unavailable` or `unreadable`, or a skill has no `version`)* | Not an error: see the table in [Release](#release) and [How a skill's version is found](#how-a-skills-version-is-found). |
 
 Turns that already exported are not sent again, even after you fix a problem in your
 settings. Delete the conversation's cursor file to resend them.

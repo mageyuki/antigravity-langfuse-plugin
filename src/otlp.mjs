@@ -191,8 +191,9 @@ export function buildOtlpTracesPayload(spans) {
 }
 
 /**
- * Redact the Langfuse public key, secret key and their JSON-escaped, URI-encoded, base64 and
- * Basic-auth forms.
+ * Redact the Langfuse public key, the secret key, their JSON-escaped and base64 forms and the
+ * Basic-auth token. Each of these is recognized written as it is or percent-encoded, wholly or
+ * in part and with hex digits in either letter case (`%2F` and `%2f` alike).
  * @param {unknown} text
  * @param {{ publicKey?: string, secretKey?: string } | null | undefined} config
  * @returns {string}
@@ -217,8 +218,48 @@ export function createSecretRedactor(config) {
   return (text) => (tokens.length > 0 && typeof text === "string" && text.length > 0 ? redactWithTokens(text, tokens) : text);
 }
 
+const MAX_KEPT_PATTERNS = 64;
+/** @type {Map<string, RegExp>} */
+const percentTolerantPatterns = new Map();
+
+/** Hex digits of one byte as a pattern accepting either letter case (`0x2f` -> `2[fF]`). */
+function hexByteSource(byte) {
+  return [...byte.toString(16).padStart(2, "0")]
+    .map((digit) => (/[a-f]/.test(digit) ? `[${digit}${digit.toUpperCase()}]` : digit))
+    .join("");
+}
+
 /**
- * Every form of the configured keys that must never leave the process, longest first.
+ * Pattern matching a token with each of its characters written either as it is or
+ * percent-encoded (its UTF-8 bytes as `%XX`, hex digits in either letter case). It therefore
+ * matches the token itself and every wholly or partly percent-encoded form of it.
+ * Patterns are built on first use and kept, since the same few tokens are matched many times.
+ * @param {string} token
+ * @returns {RegExp}
+ */
+function percentTolerantPattern(token) {
+  let pattern = percentTolerantPatterns.get(token);
+  if (!pattern) {
+    let source = "";
+    for (const char of token) {
+      const literal = char.replace(/[.*+?^${}()|[\]\\/-]/g, "\\$&");
+      // A lone surrogate has no UTF-8 bytes of its own, so it can only appear as it is.
+      source += char.isWellFormed()
+        ? `(?:${literal}|${[...Buffer.from(char, "utf8")].map((byte) => `%${hexByteSource(byte)}`).join("")})`
+        : literal;
+    }
+    pattern = new RegExp(source, "g");
+    if (percentTolerantPatterns.size >= MAX_KEPT_PATTERNS) {
+      percentTolerantPatterns.clear();
+    }
+    percentTolerantPatterns.set(token, pattern);
+  }
+  return pattern;
+}
+
+/**
+ * Every form of the configured keys that must never leave the process, longest first, so a key
+ * inside a longer form never leaves fragments of that form behind.
  * @param {{ publicKey?: string, secretKey?: string } | null | undefined} config
  * @returns {string[]}
  */
@@ -236,18 +277,7 @@ function secretTokens(config) {
     }
     tokens.add(item);
     // The form a key takes inside JSON-encoded captured text (e.g. tool arguments).
-    const jsonEscaped = JSON.stringify(item).slice(1, -1);
-    if (jsonEscaped !== item) {
-      tokens.add(jsonEscaped);
-    }
-    try {
-      const encoded = encodeURIComponent(item);
-      if (encoded !== item) {
-        tokens.add(encoded);
-      }
-    } catch {
-      // Lone surrogates cannot be URI-encoded; the raw form is still redacted.
-    }
+    tokens.add(JSON.stringify(item).slice(1, -1));
     tokens.add(Buffer.from(item, "utf8").toString("base64"));
   }
   if (publicKey && secretKey) {
@@ -259,7 +289,8 @@ function secretTokens(config) {
 function redactWithTokens(text, tokens) {
   let result = text;
   for (const token of tokens) {
-    result = result.split(token).join("[REDACTED]");
+    // Without a "%" nothing can be percent-encoded, and plain replacement is much cheaper.
+    result = result.includes("%") ? result.replace(percentTolerantPattern(token), "[REDACTED]") : result.split(token).join("[REDACTED]");
   }
   return result;
 }
@@ -283,7 +314,7 @@ function redactOtlpNode(node, tokens, parentKey) {
  * Return a redacted copy of an OTLP/HTTP JSON payload (or of any part of one, such as a single
  * span): every attribute `stringValue` (including those inside `arrayValue.values`), every span
  * or scope `name` (a tool span is named after the transcript's tool) and every `status.message`
- * has the configured keys and their URI-encoded, base64 and Basic-auth forms replaced with
+ * has every form of the configured keys that `redactLangfuseSecrets` knows replaced with
  * `[REDACTED]`. IDs, timestamps and attribute keys are left unchanged.
  * The input is never mutated.
  * @template T
