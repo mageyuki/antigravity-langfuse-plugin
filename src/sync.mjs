@@ -1,11 +1,13 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { getHomeDir, resolveLangfuseConfig } from "./config.mjs";
+import { getStateDir, resolveLangfuseConfig } from "./config.mjs";
+import { resolveExportContext } from "./context.mjs";
 import { buildOtlpTracesPayload, postOtlpTraces, redactLangfuseSecrets, redactOtlpPayloadSecrets } from "./otlp.mjs";
 import {
   CONVERSATION_ID_RE,
   MAX_NAME_BYTES,
+  SKILLS_AVAILABLE_ATTRIBUTE,
   buildConversationUnits,
   groupSubagentSegments,
   groupTranscriptTurns,
@@ -90,11 +92,7 @@ function ownValue(object, key) {
  * @returns {string}
  */
 export function getCursorDir(env = process.env) {
-  const stateHome =
-    typeof env.XDG_STATE_HOME === "string" && env.XDG_STATE_HOME.trim().length > 0
-      ? env.XDG_STATE_HOME.trim()
-      : path.join(getHomeDir(env), ".local", "state");
-  return path.join(stateHome, "antigravity-langfuse-plugin", "langfuse-cursors");
+  return path.join(getStateDir(env), "langfuse-cursors");
 }
 
 /**
@@ -531,11 +529,13 @@ function shrinkText(text, budget) {
  * Copy of an OTLP span whose captured free text (`SHRINKABLE_ATTRIBUTES` and `status.message`)
  * is cut to `budget` bytes. At budget 0 that text is reduced to a marker and every other string
  * (span name, attribute values, array items) is capped at `MAX_NAME_BYTES`, which bounds the
- * span's serialized size whatever the content or configuration.
+ * span's serialized size whatever the content or configuration. The available-skills list is
+ * JSON that a cut would break, so at budget 0 that attribute is removed instead.
  */
 function shrinkSpan(span, budget) {
   const cap = (text) => (budget === 0 ? shrinkText(text, MAX_NAME_BYTES) : text);
-  const attributes = span.attributes.map(({ key, value }) => {
+  const kept = budget === 0 ? span.attributes.filter(({ key }) => key !== SKILLS_AVAILABLE_ATTRIBUTE) : span.attributes;
+  const attributes = kept.map(({ key, value }) => {
     if (typeof value?.stringValue === "string") {
       return { key, value: { stringValue: SHRINKABLE_ATTRIBUTES.has(key) ? shrinkText(value.stringValue, budget) : cap(value.stringValue) } };
     }
@@ -710,6 +710,10 @@ function resolveSegmentAnchors(segments, childId, state, invoke, parentIndex) {
  * `MAX_TRACKED_SUBAGENTS` conversations), within `MAX_EXPORT_BYTES` per Stop; the rest follows on
  * later Stops. The cursor advances only after Langfuse cleanly accepts the spans, so failed
  * exports are retried on the next Stop. Never throws; errors are returned credential-redacted.
+ *
+ * When a release or skill directories are configured, they are resolved once per Stop (see
+ * `resolveExportContext`) and attached to the spans. That step is fail-open and time-limited:
+ * whatever goes wrong in it, the export itself goes ahead.
  * @param {{
  *   conversationId?: string,
  *   transcriptPath?: string,
@@ -718,10 +722,11 @@ function resolveSegmentAnchors(segments, childId, state, invoke, parentIndex) {
  *   lastUserInput?: string,
  *   hookEventName?: string,
  * }} payload Antigravity Stop hook payload
- * @param {{ env?: NodeJS.ProcessEnv }} [options]
+ * @param {{ env?: NodeJS.ProcessEnv, lookupBudgetMs?: number }} [options] `lookupBudgetMs`
+ *   replaces the default time limit of the release and skill lookups (0 or less: no lookup request)
  * @returns {Promise<SyncResult>}
  */
-export async function syncTranscriptToLangfuse(payload, { env = process.env } = {}) {
+export async function syncTranscriptToLangfuse(payload, { env = process.env, lookupBudgetMs } = {}) {
   let config = null;
   try {
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
@@ -757,13 +762,20 @@ export async function syncTranscriptToLangfuse(payload, { env = process.env } = 
       });
     }
 
+    let exportContext = {};
+    try {
+      exportContext = await resolveExportContext(config, { env, lookupBudgetMs });
+    } catch {
+      exportContext = {}; // Fail-open: a failed lookup never stops the export.
+    }
+
     // Group the whole transcript before applying the cursor: a Stop can fire several times
     // within one user turn, and responses or tool results appended after an earlier export still
     // belong to the turn that started before the cursor.
     const root = buildConversationUnits(
       groupTranscriptTurns(entries),
       { conversationId, workspacePaths, modelName, lastUserInput },
-      { ...config, afterStepIndex: cursor.lastStepIndex },
+      { ...config, afterStepIndex: cursor.lastStepIndex, exportContext },
     );
 
     const batch = createExportBatch(config);
@@ -852,7 +864,7 @@ export async function syncTranscriptToLangfuse(payload, { env = process.env } = 
               role: invoke.role,
               typeName: invoke.typeName,
             },
-            { ...config, afterStepIndex: state.lastStepIndex, anchors },
+            { ...config, afterStepIndex: state.lastStepIndex, anchors, exportContext },
           );
           indexes.set(childId, child.index);
           for (const unit of child.units) {

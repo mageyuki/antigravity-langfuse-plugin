@@ -239,3 +239,116 @@ test("baseUrl allows https and loopback http by default and rejects other plain 
     );
   }
 });
+
+test("release, releasePrompt and skillDirs are absent unless configured, and resolve ~ and relative paths from the config file", (t) => {
+  const tmp = makeTempDir(t);
+  const env = isolatedEnv(tmp, KEYS);
+  const configDir = path.dirname(defaultConfigPath(env));
+
+  // LANGFUSE_RELEASE belongs to other Langfuse tools and is never read.
+  const plain = resolveLangfuseConfig({ ...env, LANGFUSE_RELEASE: "other-tool@7" }).config;
+  for (const key of ["release", "releasePrompt", "skillDirs"]) {
+    assert.equal(Object.hasOwn(plain, key), false, `${key} must be absent by default`);
+  }
+
+  writeJson(defaultConfigPath(env), { release: "  my-app@1.2.3  " });
+  assert.equal(resolveLangfuseConfig(env).config.release, "my-app@1.2.3");
+
+  writeJson(defaultConfigPath(env), {
+    releasePrompt: { name: "team/AGENTS", file: "rules/AGENTS.md" },
+    skillDirs: ["skills", "~/plugins/*/skills", "/abs/skills"],
+  });
+  let config = resolveLangfuseConfig(env).config;
+  assert.equal(Object.hasOwn(config, "release"), false);
+  assert.deepEqual(config.releasePrompt, { name: "team/AGENTS", file: path.join(configDir, "rules", "AGENTS.md") });
+  assert.deepEqual(config.skillDirs, [path.join(configDir, "skills"), path.join(env.HOME, "plugins", "*", "skills"), "/abs/skills"]);
+
+  writeJson(defaultConfigPath(env), { releasePrompt: { name: "team/AGENTS", file: "~/rules/AGENTS.md" } });
+  assert.equal(resolveLangfuseConfig(env).config.releasePrompt.file, path.join(env.HOME, "rules", "AGENTS.md"));
+
+  // AGY_LANGFUSE_RELEASE replaces both `release` and `releasePrompt` of the config file.
+  config = resolveLangfuseConfig({ ...env, AGY_LANGFUSE_RELEASE: " env-release " }).config;
+  assert.equal(config.release, "env-release");
+  assert.equal(Object.hasOwn(config, "releasePrompt"), false);
+  writeJson(defaultConfigPath(env), { release: "file-release", skillDirs: ["skills"] });
+  assert.equal(resolveLangfuseConfig({ ...env, AGY_LANGFUSE_RELEASE: "env-release" }).config.release, "env-release");
+
+  // AGY_LANGFUSE_SKILL_DIRS replaces the config file's list. Empty segments are ignored, so a
+  // stray delimiter never stands for the working directory.
+  const d = path.delimiter;
+  config = resolveLangfuseConfig({ ...env, AGY_LANGFUSE_SKILL_DIRS: `${d}~/a${d}${d} /abs/b ${d}` }).config;
+  assert.deepEqual(config.skillDirs, [path.join(env.HOME, "a"), "/abs/b"]);
+  assert.deepEqual(resolveLangfuseConfig({ ...env, AGY_LANGFUSE_SKILL_DIRS: "rel/dir" }).config.skillDirs, [path.resolve("rel/dir")]);
+});
+
+test("invalid release and skill settings are rejected with messages that never echo the value", (t) => {
+  const tmp = makeTempDir(t);
+  const env = isolatedEnv(tmp, KEYS);
+  const leaked = "sk-must-not-leak";
+  const prompt = (fields) => ({ releasePrompt: { name: "team/AGENTS", file: "AGENTS.md", ...fields } });
+
+  const cases = [
+    ["release not a string", { release: 7 }, {}, /"release"/],
+    ["release over 200 bytes", { release: `${leaked}${"é".repeat(100)}` }, {}, /"release"/],
+    ["release with a control character", { release: `${leaked}\u0007x` }, {}, /"release"/],
+    ["release with |", { release: `${leaked}|x` }, {}, /"release"/],
+    ["release starting with /", { release: `/${leaked}` }, {}, /"release"/],
+    ["release ending with /", { release: `${leaked}/` }, {}, /"release"/],
+    ["release with //", { release: `${leaked}//x` }, {}, /"release"/],
+    ["release with a lone surrogate", { release: `${leaked}\ud800x` }, {}, /"release"/],
+    // A blank release is a mistake, not "no release": it must not quietly give way to releasePrompt.
+    ["release blank", { release: "   " }, {}, /"release"/],
+    ["release blank next to releasePrompt", { release: "", ...prompt() }, {}, /"release"/],
+    ["release and releasePrompt together", { release: leaked, ...prompt() }, {}, /either "release" or "releasePrompt"/],
+    ["releasePrompt not an object", { releasePrompt: leaked }, {}, /"releasePrompt"/],
+    ["releasePrompt with an unknown key", prompt({ [leaked]: 1 }), {}, /"releasePrompt"/],
+    ["releasePrompt without name", { releasePrompt: { file: "AGENTS.md" } }, {}, /"releasePrompt\.name"/],
+    ["releasePrompt with an invalid name", prompt({ name: `${leaked}//x` }), {}, /"releasePrompt\.name"/],
+    ["releasePrompt without file", { releasePrompt: { name: "team/AGENTS" } }, {}, /"releasePrompt\.file"/],
+    ["releasePrompt with NUL in the name", prompt({ name: `${leaked}\u0000x` }), {}, /"releasePrompt\.name"/],
+    ["releasePrompt with a blank file", prompt({ file: "  " }), {}, /"releasePrompt\.file"/],
+    ["releasePrompt with NUL in the file", prompt({ file: `${leaked}\u0000.md` }), {}, /"releasePrompt\.file"/],
+    ["releasePrompt with a lone surrogate in the file", prompt({ file: `${leaked}\udc00.md` }), {}, /"releasePrompt\.file"/],
+    ["skillDirs not an array", { skillDirs: leaked }, {}, /"skillDirs"/],
+    ["skillDirs empty", { skillDirs: [] }, {}, /"skillDirs"/],
+    ["skillDirs with a blank element", { skillDirs: [leaked, "  "] }, {}, /"skillDirs"/],
+    ["skillDirs with an empty element", { skillDirs: [""] }, {}, /"skillDirs"/],
+    ["skillDirs with a non-string element", { skillDirs: [leaked, 1] }, {}, /"skillDirs"/],
+    ["skillDirs with 33 elements", { skillDirs: Array.from({ length: 33 }, (_, i) => `d${i}`) }, {}, /"skillDirs"/],
+    ["config file checked even when the env overrides it", { release: `${leaked}|x` }, { AGY_LANGFUSE_RELEASE: "ok" }, /"release"/],
+    ["env release invalid", {}, { AGY_LANGFUSE_RELEASE: `${leaked}|x` }, /AGY_LANGFUSE_RELEASE/],
+    ["env skill dirs naming no directory", {}, { AGY_LANGFUSE_SKILL_DIRS: `${path.delimiter}${path.delimiter}` }, /AGY_LANGFUSE_SKILL_DIRS/],
+    [
+      "env skill dirs with 33 directories",
+      {},
+      { AGY_LANGFUSE_SKILL_DIRS: Array.from({ length: 33 }, (_, i) => `/d${i}`).join(path.delimiter) },
+      /AGY_LANGFUSE_SKILL_DIRS/,
+    ],
+  ];
+  for (const [label, configFile, extraEnv, expected] of cases) {
+    writeJson(defaultConfigPath(env), configFile);
+    assert.throws(
+      () => resolveLangfuseConfig({ ...env, ...extraEnv }),
+      (err) => {
+        assert.match(err.message, expected, label);
+        assert.equal(err.message.includes(leaked), false, `${label}: value echoed`);
+        return true;
+      },
+      label,
+    );
+  }
+
+  // Exactly 200 bytes and exactly 32 directories are still accepted.
+  writeJson(defaultConfigPath(env), { release: "é".repeat(100), skillDirs: Array.from({ length: 32 }, (_, i) => `d${i}`) });
+  const { config } = resolveLangfuseConfig(env);
+  assert.equal(config.release, "é".repeat(100));
+  assert.equal(config.skillDirs.length, 32);
+
+  // A disabled exporter and missing credentials still win over invalid release settings.
+  writeJson(defaultConfigPath(env), { enabled: false, release: "a|b", skillDirs: [] });
+  assert.deepEqual(resolveLangfuseConfig(env), { skipped: "disabled" });
+  writeJson(defaultConfigPath(env), {});
+  assert.deepEqual(resolveLangfuseConfig({ ...isolatedEnv(tmp), AGY_LANGFUSE_RELEASE: "a|b", AGY_LANGFUSE_SKILL_DIRS: path.delimiter }), {
+    skipped: "no_credentials",
+  });
+});

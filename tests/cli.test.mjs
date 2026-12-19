@@ -84,6 +84,47 @@ test("the Stop hook CLI aborts a stalled export at timeoutMs and still prints {}
   );
 });
 
+// The test-level timeout turns a hook that waits for the lookup forever into a failure.
+test("the Stop hook CLI gives up on a stalled release lookup within its time limit and still exports silently", { timeout: 5000 }, async (t) => {
+  const tmp = makeTempDir(t);
+  // Lookups (GET) are read and never answered; the export (POST) is accepted.
+  const server = await startServer(t, (req, res) => {
+    if (req.method === "POST") {
+      reply(200, "{}")(req, res);
+    }
+  });
+  const ruleFile = path.join(tmp, "AGENTS.md");
+  fs.writeFileSync(ruleFile, "# Rules\n");
+  const env = isolatedEnv(tmp, {
+    LANGFUSE_BASE_URL: server.baseUrl,
+    LANGFUSE_PUBLIC_KEY: PUBLIC_KEY,
+    LANGFUSE_SECRET_KEY: SECRET_KEY,
+    // Lookups get min(1500, 8000 - timeoutMs) = 300 ms.
+    AGY_LANGFUSE_TIMEOUT_MS: "7700",
+  });
+  writeJson(path.join(env.XDG_CONFIG_HOME, "antigravity-langfuse", "config.json"), {
+    releasePrompt: { name: "team/AGENTS", file: ruleFile },
+  });
+  const transcriptPath = path.join(tmp, "transcript.jsonl");
+  writeJsonl(transcriptPath, [
+    { step_index: 0, type: "USER_INPUT", created_at: "2026-12-18T13:00:00Z", content: "Hi" },
+    { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-12-18T13:00:01Z", content: "Hello" },
+  ]);
+
+  const result = await runHookCli(JSON.stringify({ conversationId: "cli-lookup", transcriptPath }), env);
+  assert.equal(result.stderr, "", "a lookup problem is not an error of the hook");
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout, "{}\n");
+  assert.deepEqual(
+    server.requests.map((request) => request.method),
+    ["GET", "POST"],
+  );
+  const [turn] = server.requests[1].body.resourceSpans[0].scopeSpans[0].spans;
+  const attributes = Object.fromEntries(turn.attributes.map(({ key, value }) => [key, value.stringValue]));
+  assert.match(attributes["langfuse.release"], /^team\/AGENTS#[0-9a-f]{12}$/);
+  assert.equal(attributes["langfuse.observation.metadata.releaseStatus"], "unavailable");
+});
+
 test("the Stop hook CLI stays silent when Langfuse is not configured", async (t) => {
   const tmp = makeTempDir(t);
   const transcriptPath = path.join(tmp, "transcript.jsonl");

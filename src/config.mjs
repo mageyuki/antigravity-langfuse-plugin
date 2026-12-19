@@ -16,7 +16,14 @@ export const DEFAULT_NAMES = Object.freeze({
   agentName: "antigravity",
 });
 
+/** UTF-8 byte cap for `release`, `releasePrompt.name` and `AGY_LANGFUSE_RELEASE`. */
+export const MAX_RELEASE_NAME_BYTES = 200;
+/** Maximum number of `skillDirs` entries (config file or `AGY_LANGFUSE_SKILL_DIRS`). */
+export const MAX_SKILL_DIRS = 32;
+
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+const RELEASE_NAME_RULE =
+  'a string of 1 to 200 UTF-8 bytes without control characters or "|", not starting or ending with "/" and without "//"';
 /** Configurable names: `[config file / LangfuseConfig key, env var]`. */
 const NAME_FIELDS = [
   ["traceName", "AGY_LANGFUSE_TRACE_NAME"],
@@ -36,7 +43,15 @@ const NAME_FIELDS = [
  *   agentName: string,
  *   captureIo: boolean,
  *   timeoutMs: number,
+ *   release?: string,
+ *   releasePrompt?: { name: string, file: string },
+ *   skillDirs?: string[],
  * }} LangfuseConfig
+ *
+ * `release`, `releasePrompt` and `skillDirs` are present only when configured. At most one of
+ * `release` (a fixed value) and `releasePrompt` (a Langfuse prompt name plus the absolute path of
+ * the local rule file it is matched against) is set. `skillDirs` holds absolute directory
+ * patterns in which a path segment that is exactly `*` matches any one directory.
  */
 
 function trimmedOrNull(value) {
@@ -70,6 +85,38 @@ export function expandHome(filePath, env = process.env) {
     return path.join(getHomeDir(env), filePath.slice(2));
   }
   return filePath;
+}
+
+/**
+ * State directory shared by the export cursors and the lookup cache:
+ * `${XDG_STATE_HOME:-~/.local/state}/antigravity-langfuse-plugin`.
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {string}
+ */
+export function getStateDir(env = process.env) {
+  const stateHome = trimmedOrNull(env.XDG_STATE_HOME) || path.join(getHomeDir(env), ".local", "state");
+  return path.join(stateHome, "antigravity-langfuse-plugin");
+}
+
+/**
+ * Whether a value is usable as a release value or Langfuse prompt name: an already trimmed,
+ * well-formed string of 1 to `MAX_RELEASE_NAME_BYTES` UTF-8 bytes without control characters or
+ * `|`, not starting or ending with `/` and without `//`.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isValidReleaseName(value) {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value === value.trim() &&
+    value.isWellFormed() &&
+    Buffer.byteLength(value, "utf8") <= MAX_RELEASE_NAME_BYTES &&
+    !/[\p{Cc}|]/u.test(value) &&
+    !value.startsWith("/") &&
+    !value.endsWith("/") &&
+    !value.includes("//")
+  );
 }
 
 /**
@@ -228,7 +275,87 @@ function booleanField(obj, key, label, filePath) {
 }
 
 /**
- * Validate every known config file field up front (unknown keys are ignored).
+ * Optional release-name field (see `isValidReleaseName`): absent/null -> null; anything else
+ * must be a valid name once trimmed, so a blank string throws like any other invalid value
+ * instead of counting as "not set". Messages name the key only, never the value.
+ */
+function releaseNameField(obj, key, label, filePath, displayKey = key) {
+  const value = obj[key];
+  if (value === undefined || value === null) {
+    return null;
+  }
+  const trimmed = typeof value === "string" ? value.trim() : null;
+  if (!isValidReleaseName(trimmed)) {
+    throw fieldError(label, filePath, displayKey, RELEASE_NAME_RULE);
+  }
+  return trimmed;
+}
+
+/**
+ * Optional `releasePrompt`: an object with exactly a valid `name` and a `file` that is a
+ * non-blank, well-formed string (no lone surrogates) without NUL characters.
+ */
+function releasePromptField(file, label, filePath) {
+  const value = file.releasePrompt;
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (!isPlainObject(value) || Object.keys(value).some((key) => key !== "name" && key !== "file")) {
+    throw fieldError(label, filePath, "releasePrompt", 'an object with only "name" and "file"');
+  }
+  const name = releaseNameField(value, "name", label, filePath, "releasePrompt.name");
+  if (name === null) {
+    throw fieldError(label, filePath, "releasePrompt.name", RELEASE_NAME_RULE);
+  }
+  const promptFile = typeof value.file === "string" ? trimmedOrNull(value.file) : null;
+  if (promptFile === null || promptFile.includes("\0") || !promptFile.isWellFormed()) {
+    throw fieldError(label, filePath, "releasePrompt.file", "a non-empty file path");
+  }
+  return { name, file: promptFile };
+}
+
+function isDirectoryPattern(value) {
+  return typeof value === "string" && value.trim().length > 0 && !value.includes("\0");
+}
+
+/** Optional `skillDirs`: 1 to `MAX_SKILL_DIRS` non-blank directory patterns (trimmed). */
+function skillDirsField(file, label, filePath) {
+  const value = file.skillDirs;
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_SKILL_DIRS || !value.every(isDirectoryPattern)) {
+    throw fieldError(label, filePath, "skillDirs", `an array of 1 to ${MAX_SKILL_DIRS} non-empty directory paths`);
+  }
+  return value.map((dir) => dir.trim());
+}
+
+/**
+ * `AGY_LANGFUSE_SKILL_DIRS`: directory patterns separated by `path.delimiter`. Unset or blank ->
+ * null. Empty segments (a leading, trailing or doubled delimiter) are ignored, so they can never
+ * stand for the working directory; a value that then names no directory, or more than
+ * `MAX_SKILL_DIRS`, throws. A leading `~` is expanded and relative paths resolve from the
+ * working directory.
+ */
+function envSkillDirs(env) {
+  const raw = trimmedOrNull(env.AGY_LANGFUSE_SKILL_DIRS);
+  if (raw === null) {
+    return null;
+  }
+  const dirs = raw
+    .split(path.delimiter)
+    .map((dir) => dir.trim())
+    .filter((dir) => dir.length > 0);
+  if (dirs.length < 1 || dirs.length > MAX_SKILL_DIRS || !dirs.every(isDirectoryPattern)) {
+    throw new Error(
+      `Invalid AGY_LANGFUSE_SKILL_DIRS: expected 1 to ${MAX_SKILL_DIRS} directory paths separated by "${path.delimiter}".`,
+    );
+  }
+  return dirs.map((dir) => path.resolve(expandHome(dir, env)));
+}
+
+/**
+ * Validate every known config file field up front (unknown top-level keys are ignored).
  * @param {Record<string, unknown>} file
  * @param {string} filePath
  */
@@ -245,6 +372,11 @@ function normalizeConfigFile(file, filePath) {
   for (const [key] of NAME_FIELDS) {
     names[key] = stringField(file, key, label, filePath);
   }
+  const release = releaseNameField(file, "release", label, filePath);
+  const releasePrompt = releasePromptField(file, label, filePath);
+  if (release !== null && releasePrompt !== null) {
+    throw new Error(`Invalid Langfuse ${label} at ${filePath}: set either "release" or "releasePrompt", not both.`);
+  }
   return {
     baseUrl: stringField(file, "baseUrl", label, filePath),
     publicKey: stringField(file, "publicKey", label, filePath),
@@ -254,6 +386,9 @@ function normalizeConfigFile(file, filePath) {
     captureIo: booleanField(file, "captureIo", label, filePath),
     timeoutMs,
     names,
+    release,
+    releasePrompt,
+    skillDirs: skillDirsField(file, label, filePath),
   };
 }
 
@@ -321,6 +456,31 @@ export function resolveLangfuseConfig(env = process.env) {
     names[key] = trimmedOrNull(env[envName]) ?? file.names[key] ?? DEFAULT_NAMES[key];
   }
 
+  // Release and skill settings are added only when configured, so an installation without
+  // them resolves to exactly the same configuration as before these settings existed.
+  // `LANGFUSE_RELEASE` is deliberately never read: other Langfuse tools set it for themselves.
+  const configDir = path.dirname(configLocation.path);
+  const context = {};
+  const envRelease = trimmedOrNull(env.AGY_LANGFUSE_RELEASE);
+  if (envRelease !== null) {
+    if (!isValidReleaseName(envRelease)) {
+      throw new Error(`Invalid AGY_LANGFUSE_RELEASE: expected ${RELEASE_NAME_RULE}.`);
+    }
+    context.release = envRelease; // Replaces both `release` and `releasePrompt` of the config file.
+  } else if (file.release !== null) {
+    context.release = file.release;
+  } else if (file.releasePrompt !== null) {
+    context.releasePrompt = {
+      name: file.releasePrompt.name,
+      file: path.resolve(configDir, expandHome(file.releasePrompt.file, env)),
+    };
+  }
+  const skillDirs =
+    envSkillDirs(env) ?? (file.skillDirs ? file.skillDirs.map((dir) => path.resolve(configDir, expandHome(dir, env))) : null);
+  if (skillDirs !== null) {
+    context.skillDirs = skillDirs;
+  }
+
   return {
     config: {
       baseUrl,
@@ -332,6 +492,7 @@ export function resolveLangfuseConfig(env = process.env) {
       agentName: names.agentName,
       captureIo: envBoolean(env, "AGY_LANGFUSE_CAPTURE_IO") ?? file.captureIo ?? true,
       timeoutMs: envTimeout(env) ?? file.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      ...context,
     },
   };
 }

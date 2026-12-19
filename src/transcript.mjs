@@ -35,7 +35,10 @@ const GENERIC_HEADER_RE = /^Created At: ([^\n]+)\nCompleted At: ([^\n]+)(?:\n|$)
 const SYSTEM_MESSAGE_RE =
   /\[Message\] timestamp=\S+ sender=([A-Za-z0-9_-]{1,128}) priority=\S+ content=([\s\S]*?)(?:\n<\/SYSTEM_MESSAGE>\s*)?$/;
 const SKILL_PATH_RE = /(?:^|\/)skills\/([^/]+)\/SKILL\.md$/;
-const SKILL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** Skill names (the directory holding a `SKILL.md`) that are reported as tags or as available. */
+export const SKILL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** Attribute listing the skills available to a generation, as JSON `[{ "name", "version"? }]`. */
+export const SKILLS_AVAILABLE_ATTRIBUTE = "langfuse.observation.skills_available";
 const INVOKE_RESULT_MARKER = "Created the following subagent:";
 
 /**
@@ -347,6 +350,32 @@ export function extractSkillName(toolName, status, decodedArgs) {
 }
 
 /**
+ * Whether a file path lies inside the directory of an available skill, by the rule Langfuse
+ * applies to generic file reads: no `..` segment, exactly one path segment that is an available
+ * skill name, that segment directly below a `skills` segment, and a non-empty path after it (a
+ * path that only ends in separators after the name is the directory itself, not a file in it).
+ * Backslashes count as separators.
+ * @param {unknown} rawPath
+ * @param {Set<string>} skillNames
+ * @returns {boolean}
+ */
+export function isAvailableSkillPath(rawPath, skillNames) {
+  if (typeof rawPath !== "string" || !(skillNames instanceof Set) || skillNames.size === 0) {
+    return false;
+  }
+  const segments = rawPath.replace(/\\/g, "/").split("/");
+  if (segments.includes("..")) {
+    return false;
+  }
+  const matches = segments.filter((segment) => skillNames.has(segment));
+  if (matches.length !== 1) {
+    return false;
+  }
+  const at = segments.indexOf(matches[0]);
+  return segments[at - 1] === "skills" && segments.slice(at + 1).some((segment) => segment !== "");
+}
+
+/**
  * Format skill names as Langfuse trace tags: deduplicated, sorted, at most `MAX_SKILL_TAGS`,
  * each `skill:<name>`. Invalid names and nulls are ignored.
  * @param {Iterable<unknown>} names
@@ -605,6 +634,15 @@ function extractInvokedConversationId(body) {
  * Subagent segments need an anchor (`options.anchors[segmentIndex]`, with a trace ID); segments
  * without one produce no units. The segment span's parent is the anchor's tool span
  * (`tool:<parent>:<anchorStep>`) with `captureIo`, else the anchor's container span.
+ *
+ * `options.exportContext` (see `resolveExportContext`) describes the environment of the export.
+ * Its `release` is set as `langfuse.release` on every span, whatever `captureIo` is. Its
+ * `releaseStatus` goes into the metadata of header spans only: observation and trace metadata of
+ * a turn span, observation metadata of a subagent span. With `captureIo`, its
+ * `skillsAvailableJson` is set as `langfuse.observation.skills_available` on every generation
+ * and on each `DONE` `read_file` tool span whose `Path` lies inside an available skill's
+ * directory (see `isAvailableSkillPath`, names from `skillNames`); tool arguments are exported
+ * unchanged either way.
  * @param {Array<TranscriptTurn | SubagentSegment>} groups
  * @param {{
  *   conversationId: string,
@@ -627,6 +665,7 @@ function extractInvokedConversationId(body) {
  *   anchors?: Array<SegmentAnchor | null | undefined>,
  *   publicKey?: string,
  *   secretKey?: string,
+ *   exportContext?: { release?: string, releaseStatus?: string, skillsAvailableJson?: string, skillNames?: string[] },
  * }} [options]
  * @returns {{ units: ConversationUnit[], index: ConversationIndex }}
  */
@@ -651,6 +690,17 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
   const groupList = (Array.isArray(groups) ? groups : []).filter((group) => group && Array.isArray(group.entries));
   const workspacePathsJson = JSON.stringify(Array.isArray(workspacePaths) ? workspacePaths : []);
   const sessionAttributes = { "langfuse.session.id": rootConversationId, "session.id": rootConversationId };
+  const exportContext = options.exportContext && typeof options.exportContext === "object" ? options.exportContext : {};
+  const release = nonEmptyString(redact(exportContext.release));
+  const releaseAttributes = release ? { "langfuse.release": release } : {};
+  const releaseStatus = nonEmptyString(exportContext.releaseStatus);
+  const skillsAvailableJson = captureIo ? nonEmptyString(exportContext.skillsAvailableJson) : null;
+  const skillsAttributes = skillsAvailableJson ? { [SKILLS_AVAILABLE_ATTRIBUTE]: skillsAvailableJson } : {};
+  const availableSkillNames = new Set(
+    skillsAvailableJson && Array.isArray(exportContext.skillNames)
+      ? exportContext.skillNames.filter((name) => typeof name === "string")
+      : [],
+  );
 
   const parsedGenerics = new Map();
   const parsedGeneric = (entry) => {
@@ -678,6 +728,12 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
       invokedConversationId: toolName === "invoke_subagent" && status === "DONE" ? extractInvokedConversationId(parsed.body) : null,
     };
     tool.skillName = toolName === "read_file" ? extractSkillName(toolName, status, tool.args()) : null;
+    tool.readsAvailableSkill =
+      toolName === "read_file" &&
+      status === "DONE" &&
+      availableSkillNames.size > 0 &&
+      Object.hasOwn(tool.args(), "Path") &&
+      isAvailableSkillPath(tool.args().Path, availableSkillNames);
     const list = toolsByPlanner.get(match.planner);
     if (list) {
       list.push(tool);
@@ -796,6 +852,7 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
           endTime: groupEndTime,
           attributes: {
             ...sessionAttributes,
+            ...releaseAttributes,
             "langfuse.observation.type": "agent",
             ...(captureIo
               ? { "langfuse.observation.input": input, "langfuse.observation.output": finalReply, ...tagAttributes }
@@ -815,6 +872,7 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
                 : {}),
               depth,
               segmentIndex,
+              releaseStatus,
             }),
           },
         });
@@ -828,6 +886,7 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
           attributes: {
             "langfuse.trace.name": traceName,
             ...sessionAttributes,
+            ...releaseAttributes,
             "langfuse.observation.type": "agent",
             ...(captureIo
               ? {
@@ -843,11 +902,13 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
               agent: agentName,
               modelName: effectiveModelName,
               workspacePaths: workspacePathsJson,
+              releaseStatus,
             }),
             ...prefixMetadata("langfuse.trace.metadata.", {
               source: "antigravity",
               modelName: effectiveModelName,
               workspacePaths: workspacePathsJson,
+              releaseStatus,
             }),
           },
         });
@@ -919,7 +980,9 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
           endTime: genEndTime,
           attributes: {
             ...sessionAttributes,
+            ...releaseAttributes,
             "langfuse.observation.type": "generation",
+            ...skillsAttributes,
             "langfuse.observation.model.name": parsedModel.model,
             "langfuse.observation.usage_details": JSON.stringify({
               input: tokenCount(resp.input_tokens),
@@ -974,7 +1037,9 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
           status: otlpStatus,
           attributes: {
             ...sessionAttributes,
+            ...releaseAttributes,
             "langfuse.observation.type": "tool",
+            ...(tool.readsAvailableSkill ? skillsAttributes : {}),
             ...(captureIo
               ? {
                   "langfuse.observation.input": capture(JSON.stringify(tool.args()), MAX_FIELD_BYTES),
