@@ -10,9 +10,11 @@ export const OTLP_SCOPE_NAME = "antigravity-langfuse-plugin";
 export const OTLP_SCOPE_VERSION = "0.1.0";
 /** OTLP `SPAN_KIND_INTERNAL`. */
 export const OTLP_SPAN_KIND_INTERNAL = 1;
+/** OTLP `STATUS_CODE_ERROR`. */
+export const OTLP_STATUS_CODE_ERROR = 2;
 
 /** Largest epoch milliseconds whose nanoseconds still fit OTLP `fixed64` (uint64): 18446744073709. */
-const MAX_OTLP_MS = Number((2n ** 64n - 1n) / 1_000_000n);
+export const MAX_OTLP_MS = Number((2n ** 64n - 1n) / 1_000_000n);
 
 function deterministicHex(seed, byteLength) {
   const hex = crypto.createHash("sha256").update(String(seed), "utf8").digest().subarray(0, byteLength).toString("hex");
@@ -65,7 +67,8 @@ export function isoToUnixNano(value, fallbackMs = Date.now()) {
 /**
  * Encode one OTLP `KeyValue` attribute; null/undefined values yield null.
  * Strings -> stringValue, booleans -> boolValue, safe integers -> intValue (decimal string),
- * other finite numbers -> doubleValue, objects/arrays -> JSON stringValue.
+ * other finite numbers -> doubleValue, non-empty arrays of strings -> arrayValue of stringValues
+ * (e.g. `langfuse.trace.tags`), other objects/arrays -> JSON stringValue.
  * @param {string} key
  * @param {unknown} value
  * @returns {{ key: string, value: Record<string, unknown> } | null}
@@ -76,6 +79,9 @@ export function otlpAttribute(key, value) {
   }
   if (typeof value === "string") {
     return { key, value: { stringValue: value } };
+  }
+  if (Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === "string")) {
+    return { key, value: { arrayValue: { values: value.map((item) => ({ stringValue: item })) } } };
   }
   if (typeof value === "boolean") {
     return { key, value: { boolValue: value } };
@@ -119,6 +125,8 @@ export function prefixMetadata(prefix, metadata) {
 /**
  * Build one OTLP span. Root spans (no `parentSpanId`) omit the field entirely.
  * `endTimeUnixNano` is clamped so it never precedes `startTimeUnixNano`.
+ * `status` keeps only an integer `code` and a string `message` (e.g. `{ code: 2, message }`);
+ * it defaults to the unset status `{}`.
  * @param {{
  *   traceId: string,
  *   spanId: string,
@@ -127,14 +135,24 @@ export function prefixMetadata(prefix, metadata) {
  *   startTime?: unknown,
  *   endTime?: unknown,
  *   attributes?: Record<string, unknown>,
+ *   status?: { code?: number, message?: string },
  * }} params
  * @returns {Record<string, unknown>}
  */
-export function buildOtlpSpan({ traceId, spanId, parentSpanId, name, startTime, endTime, attributes = {} }) {
+export function buildOtlpSpan({ traceId, spanId, parentSpanId, name, startTime, endTime, attributes = {}, status = {} }) {
   const startNano = isoToUnixNano(startTime);
   let endNano = isoToUnixNano(endTime, Number(BigInt(startNano) / 1_000_000n));
   if (BigInt(endNano) < BigInt(startNano)) {
     endNano = startNano;
+  }
+  const otlpStatus = {};
+  if (status && typeof status === "object") {
+    if (Number.isInteger(status.code)) {
+      otlpStatus.code = status.code;
+    }
+    if (typeof status.message === "string") {
+      otlpStatus.message = status.message;
+    }
   }
   return {
     traceId,
@@ -145,7 +163,7 @@ export function buildOtlpSpan({ traceId, spanId, parentSpanId, name, startTime, 
     startTimeUnixNano: startNano,
     endTimeUnixNano: endNano,
     attributes: buildOtlpAttributes(attributes),
-    status: {},
+    status: otlpStatus,
   };
 }
 
@@ -173,17 +191,41 @@ export function buildOtlpTracesPayload(spans) {
 }
 
 /**
- * Redact the Langfuse public key, secret key and their URI-encoded, base64 and Basic-auth forms.
+ * Redact the Langfuse public key, secret key and their JSON-escaped, URI-encoded, base64 and
+ * Basic-auth forms.
  * @param {unknown} text
  * @param {{ publicKey?: string, secretKey?: string } | null | undefined} config
  * @returns {string}
  */
 export function redactLangfuseSecrets(text, config) {
-  let result = typeof text === "string" ? text : String(text ?? "");
-  if (!result || !config || typeof config !== "object") {
+  const result = typeof text === "string" ? text : String(text ?? "");
+  if (!result) {
     return result;
   }
+  return redactWithTokens(result, secretTokens(config));
+}
 
+/**
+ * Same redaction as `redactLangfuseSecrets`, with the key forms computed once. Use it on full
+ * strings BEFORE truncating them, so a key that straddles the cut is still recognized.
+ * Non-strings are returned unchanged.
+ * @param {{ publicKey?: string, secretKey?: string } | null | undefined} config
+ * @returns {(text: unknown) => unknown}
+ */
+export function createSecretRedactor(config) {
+  const tokens = secretTokens(config);
+  return (text) => (tokens.length > 0 && typeof text === "string" && text.length > 0 ? redactWithTokens(text, tokens) : text);
+}
+
+/**
+ * Every form of the configured keys that must never leave the process, longest first.
+ * @param {{ publicKey?: string, secretKey?: string } | null | undefined} config
+ * @returns {string[]}
+ */
+function secretTokens(config) {
+  if (!config || typeof config !== "object") {
+    return [];
+  }
   const tokens = new Set();
   const publicKey = typeof config.publicKey === "string" && config.publicKey.length > 0 ? config.publicKey : null;
   const secretKey = typeof config.secretKey === "string" && config.secretKey.length > 0 ? config.secretKey : null;
@@ -193,6 +235,11 @@ export function redactLangfuseSecrets(text, config) {
       continue;
     }
     tokens.add(item);
+    // The form a key takes inside JSON-encoded captured text (e.g. tool arguments).
+    const jsonEscaped = JSON.stringify(item).slice(1, -1);
+    if (jsonEscaped !== item) {
+      tokens.add(jsonEscaped);
+    }
     try {
       const encoded = encodeURIComponent(item);
       if (encoded !== item) {
@@ -206,12 +253,46 @@ export function redactLangfuseSecrets(text, config) {
   if (publicKey && secretKey) {
     tokens.add(Buffer.from(`${publicKey}:${secretKey}`, "utf8").toString("base64"));
   }
+  return [...tokens].filter(Boolean).sort((a, b) => b.length - a.length);
+}
 
-  const ordered = [...tokens].filter(Boolean).sort((a, b) => b.length - a.length);
-  for (const token of ordered) {
+function redactWithTokens(text, tokens) {
+  let result = text;
+  for (const token of tokens) {
     result = result.split(token).join("[REDACTED]");
   }
   return result;
+}
+
+function redactOtlpNode(node, tokens, parentKey) {
+  if (Array.isArray(node)) {
+    return node.map((item) => redactOtlpNode(item, tokens, null));
+  }
+  if (!node || typeof node !== "object") {
+    return node;
+  }
+  const out = {};
+  for (const [key, value] of Object.entries(node)) {
+    const redactable = key === "stringValue" || key === "name" || (parentKey === "status" && key === "message");
+    out[key] = redactable && typeof value === "string" ? redactWithTokens(value, tokens) : redactOtlpNode(value, tokens, key);
+  }
+  return out;
+}
+
+/**
+ * Return a redacted copy of an OTLP/HTTP JSON payload (or of any part of one, such as a single
+ * span): every attribute `stringValue` (including those inside `arrayValue.values`), every span
+ * or scope `name` (a tool span is named after the transcript's tool) and every `status.message`
+ * has the configured keys and their URI-encoded, base64 and Basic-auth forms replaced with
+ * `[REDACTED]`. IDs, timestamps and attribute keys are left unchanged.
+ * The input is never mutated.
+ * @template T
+ * @param {T} payload
+ * @param {{ publicKey?: string, secretKey?: string } | null | undefined} config
+ * @returns {T}
+ */
+export function redactOtlpPayloadSecrets(payload, config) {
+  return redactOtlpNode(payload, secretTokens(config), null);
 }
 
 /**
@@ -297,7 +378,9 @@ function assertOtlpAcknowledgement(text, status) {
 /**
  * POST an OTLP/HTTP JSON traces payload to `${baseUrl}/api/public/otel/v1/traces` with Basic
  * auth and `x-langfuse-ingestion-version: 4`. Redirects are never followed, so credentials and
- * spans only ever go to the configured base URL.
+ * spans only ever go to the configured base URL. The configured keys are redacted from every
+ * span attribute string and status message before sending (see `redactOtlpPayloadSecrets`), so
+ * they cannot leak through captured content such as a tool that read a credential file.
  * Throws on network errors, timeouts, non-2xx statuses (including 3xx), unreadable or
  * non-UTF-8 2xx bodies and 2xx acknowledgements that are not clean (see
  * `assertOtlpAcknowledgement`). Messages never
@@ -333,7 +416,7 @@ export async function postOtlpTraces(config, payload) {
         "Content-Type": "application/json",
         "x-langfuse-ingestion-version": LANGFUSE_INGESTION_VERSION,
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(redactOtlpPayloadSecrets(payload, config)),
       // Never follow redirects: a 3xx fails below instead of replaying auth/spans elsewhere.
       redirect: "manual",
       signal: controller.signal,

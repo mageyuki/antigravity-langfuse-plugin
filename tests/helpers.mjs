@@ -130,6 +130,118 @@ export function stringAttrs(span) {
   return out;
 }
 
+/**
+ * Map OTLP attributes to plain values: stringValue -> string, intValue -> number, boolValue ->
+ * boolean, doubleValue -> number, arrayValue -> string[]. Fails on unknown kinds or duplicate keys.
+ */
+export function attrValues(span) {
+  const out = {};
+  for (const attr of span.attributes) {
+    const kinds = Object.keys(attr.value);
+    if (kinds.length !== 1) {
+      throw new Error(`${attr.key} must have exactly one value kind`);
+    }
+    if (Object.hasOwn(out, attr.key)) {
+      throw new Error(`duplicate attribute ${attr.key}`);
+    }
+    const [kind] = kinds;
+    const value = attr.value[kind];
+    if (kind === "stringValue" || kind === "boolValue" || kind === "doubleValue") {
+      out[attr.key] = value;
+    } else if (kind === "intValue") {
+      out[attr.key] = Number(value);
+    } else if (kind === "arrayValue") {
+      out[attr.key] = value.values.map((item) => {
+        if (Object.keys(item).length !== 1 || typeof item.stringValue !== "string") {
+          throw new Error(`${attr.key} must be an array of stringValues`);
+        }
+        return item.stringValue;
+      });
+    } else {
+      throw new Error(`${attr.key} has unsupported kind ${kind}`);
+    }
+  }
+  return out;
+}
+
 export function isoToNano(iso) {
   return `${Date.parse(iso)}000000`;
+}
+
+/** Write `<brainDir>/<conversationId>/.system_generated/logs/transcript.jsonl` and return its path. */
+export function writeBrainTranscript(brainDir, conversationId, entries) {
+  const transcriptPath = path.join(brainDir, conversationId, ".system_generated", "logs", "transcript.jsonl");
+  writeJsonl(transcriptPath, entries);
+  return transcriptPath;
+}
+
+// Antigravity transcript entry builders, shaped like real `transcript.jsonl` lines.
+const BASE_MS = Date.parse("2026-12-18T12:00:00Z");
+
+/** ISO timestamp `sec` seconds after 2026-12-18T12:00:00Z. */
+export function at(sec) {
+  return new Date(BASE_MS + sec * 1000).toISOString();
+}
+
+export function userInput(step, sec, content) {
+  return { step_index: step, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: at(sec), content };
+}
+
+export function plannerResponse(step, sec, fields = {}) {
+  return {
+    step_index: step,
+    source: "MODEL",
+    type: "PLANNER_RESPONSE",
+    status: "DONE",
+    created_at: at(sec),
+    model: "gemini-4-neon-high",
+    input_tokens: 100,
+    output_tokens: 10,
+    ...fields,
+  };
+}
+
+/** Tool call with JSON-encoded argument values, as Antigravity records them. */
+export function toolCall(name, args = {}) {
+  return { name, args: Object.fromEntries(Object.entries(args).map(([key, value]) => [key, JSON.stringify(value)])) };
+}
+
+/** `GENERIC` tool result with the `Created At:` / `Completed At:` header. */
+export function toolResult(step, sec, body, { status = "DONE", durationSec = 1, ...extra } = {}) {
+  return {
+    step_index: step,
+    source: "MODEL",
+    type: "GENERIC",
+    status,
+    created_at: at(sec),
+    content: `Created At: ${at(sec)}\nCompleted At: ${at(sec + durationSec)}\n${body}`,
+    ...extra,
+  };
+}
+
+/** Body of a `DONE` `invoke_subagent` result (spacing as in real transcripts). */
+export function invokeResultBody(childId, logAbsoluteUri = `file:///unused/${childId}/transcript.jsonl`) {
+  return [
+    "Created the following subagent:",
+    "{",
+    `  "conversationId":  "${childId}",`,
+    `  "logAbsoluteUri":  "${logAbsoluteUri}",`,
+    '  "workspaceUris":  []',
+    "}",
+    "The subagent will send you a message when it has completed its task or requires guidance.",
+  ].join("\n");
+}
+
+/** Inter-agent `SYSTEM_MESSAGE` as delivered by `invoke_subagent` / `send_message`. */
+export function systemMessage(step, sec, sender, body) {
+  return {
+    step_index: step,
+    source: "SYSTEM",
+    type: "SYSTEM_MESSAGE",
+    status: "DONE",
+    created_at: at(sec),
+    content:
+      "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n" +
+      `<SYSTEM_MESSAGE>\n[Message] timestamp=${at(sec)} sender=${sender} priority=MESSAGE_PRIORITY_HIGH content=${body}\n</SYSTEM_MESSAGE>`,
+  };
 }
