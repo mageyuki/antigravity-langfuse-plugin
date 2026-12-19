@@ -1,0 +1,12 @@
+{
+  "name": "antigravity-langfuse-plugin",
+  "author": {
+    "name": "mageyuki",
+    "url": "https://github.com/mageyuki"
+  },
+  "homepage": "https://github.com/mageyuki/antigravity-langfuse-plugin",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mageyuki/antigravity-langfuse-plugin"
+  }
+}

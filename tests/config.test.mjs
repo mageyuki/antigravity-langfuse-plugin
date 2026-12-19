@@ -1,0 +1,241 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { resolveLangfuseConfig } from "../src/config.mjs";
+import { isolatedEnv, makeTempDir, writeJson } from "./helpers.mjs";
+
+const KEYS = { LANGFUSE_PUBLIC_KEY: "pk-lf-env", LANGFUSE_SECRET_KEY: "sk-lf-env-secret" };
+
+function defaultConfigPath(env) {
+  return path.join(env.XDG_CONFIG_HOME, "antigravity-langfuse", "config.json");
+}
+
+test("env vars alone configure the exporter, with generic defaults for everything else", (t) => {
+  const tmp = makeTempDir(t);
+
+  assert.deepEqual(resolveLangfuseConfig(isolatedEnv(tmp, KEYS)), {
+    config: {
+      baseUrl: "https://cloud.langfuse.com",
+      publicKey: "pk-lf-env",
+      secretKey: "sk-lf-env-secret",
+      traceName: "antigravity.turn",
+      turnSpanName: "antigravity.turn",
+      generationName: "antigravity.generation",
+      agentName: "antigravity",
+      captureIo: true,
+      timeoutMs: 3000,
+    },
+  });
+
+  const overridden = resolveLangfuseConfig(
+    isolatedEnv(tmp, {
+      ...KEYS,
+      LANGFUSE_HOST: "https://host-fallback.example.com",
+      AGY_LANGFUSE_TRACE_NAME: "t.name",
+      AGY_LANGFUSE_TURN_SPAN_NAME: "turn.name",
+      AGY_LANGFUSE_GENERATION_NAME: "gen.name",
+      AGY_LANGFUSE_AGENT_NAME: "agent-x",
+      AGY_LANGFUSE_CAPTURE_IO: "false",
+      AGY_LANGFUSE_TIMEOUT_MS: "1500",
+    }),
+  ).config;
+  assert.equal(overridden.baseUrl, "https://host-fallback.example.com");
+  assert.equal(overridden.traceName, "t.name");
+  assert.equal(overridden.turnSpanName, "turn.name");
+  assert.equal(overridden.generationName, "gen.name");
+  assert.equal(overridden.agentName, "agent-x");
+  assert.equal(overridden.captureIo, false);
+  assert.equal(overridden.timeoutMs, 1500);
+
+  // LANGFUSE_BASE_URL wins over the LANGFUSE_HOST fallback.
+  const both = resolveLangfuseConfig(
+    isolatedEnv(tmp, { ...KEYS, LANGFUSE_HOST: "https://host.example.com", LANGFUSE_BASE_URL: "https://base.example.com/" }),
+  );
+  assert.equal(both.config.baseUrl, "https://base.example.com");
+});
+
+test("sources merge with precedence env > config file > credentialFile", (t) => {
+  const tmp = makeTempDir(t);
+  const credentialPath = path.join(tmp, "creds", "lf.json");
+  writeJson(credentialPath, {
+    baseUrl: "https://cred.example.com",
+    publicKey: "pk-from-cred",
+    secretKey: "sk-from-cred",
+  });
+  const env = isolatedEnv(tmp);
+  writeJson(defaultConfigPath(env), {
+    credentialFile: credentialPath,
+    traceName: "cfg.trace",
+    captureIo: false,
+    timeoutMs: 2500,
+  });
+
+  // credentialFile alone supplies baseUrl and both keys.
+  let config = resolveLangfuseConfig(env).config;
+  assert.equal(config.baseUrl, "https://cred.example.com");
+  assert.equal(config.publicKey, "pk-from-cred");
+  assert.equal(config.secretKey, "sk-from-cred");
+  assert.equal(config.traceName, "cfg.trace");
+  assert.equal(config.captureIo, false);
+  assert.equal(config.timeoutMs, 2500);
+
+  // The config file overrides the credentialFile field by field.
+  writeJson(defaultConfigPath(env), {
+    credentialFile: credentialPath,
+    baseUrl: "https://cfg.example.com",
+    publicKey: "pk-from-cfg",
+    traceName: "cfg.trace",
+    captureIo: false,
+    timeoutMs: 2500,
+  });
+  config = resolveLangfuseConfig(env).config;
+  assert.equal(config.baseUrl, "https://cfg.example.com");
+  assert.equal(config.publicKey, "pk-from-cfg");
+  assert.equal(config.secretKey, "sk-from-cred");
+
+  // Env vars override both files.
+  config = resolveLangfuseConfig({
+    ...env,
+    LANGFUSE_BASE_URL: "https://env.example.com",
+    LANGFUSE_SECRET_KEY: "sk-from-env",
+    AGY_LANGFUSE_TRACE_NAME: "env.trace",
+    AGY_LANGFUSE_CAPTURE_IO: "1",
+    AGY_LANGFUSE_TIMEOUT_MS: "900",
+  }).config;
+  assert.equal(config.baseUrl, "https://env.example.com");
+  assert.equal(config.publicKey, "pk-from-cfg");
+  assert.equal(config.secretKey, "sk-from-env");
+  assert.equal(config.traceName, "env.trace");
+  assert.equal(config.captureIo, true);
+  assert.equal(config.timeoutMs, 900);
+
+  // LANGFUSE_CREDENTIAL_FILE replaces the config file's credentialFile.
+  const otherCredentialPath = path.join(tmp, "creds", "other.json");
+  writeJson(otherCredentialPath, { publicKey: "pk-other", secretKey: "sk-other" });
+  config = resolveLangfuseConfig({ ...env, LANGFUSE_CREDENTIAL_FILE: otherCredentialPath }).config;
+  assert.equal(config.secretKey, "sk-other");
+  assert.equal(config.publicKey, "pk-from-cfg", "config file still beats the credential file");
+});
+
+test("config and credential paths expand a leading ~ and relative credentialFile paths resolve from the config file", (t) => {
+  const tmp = makeTempDir(t);
+  const env = isolatedEnv(tmp);
+  writeJson(path.join(env.HOME, "secrets", "lf.json"), { publicKey: "pk-home", secretKey: "sk-home" });
+  writeJson(path.join(env.HOME, "agy", "config.json"), { credentialFile: "~/secrets/lf.json" });
+
+  let config = resolveLangfuseConfig({ ...env, AGY_LANGFUSE_CONFIG: "~/agy/config.json" }).config;
+  assert.equal(config.publicKey, "pk-home");
+
+  config = resolveLangfuseConfig({ ...env, LANGFUSE_CREDENTIAL_FILE: "~/secrets/lf.json" }).config;
+  assert.equal(config.secretKey, "sk-home");
+
+  writeJson(path.join(env.HOME, "agy", "relative.json"), { credentialFile: "../secrets/lf.json" });
+  config = resolveLangfuseConfig({ ...env, AGY_LANGFUSE_CONFIG: "~/agy/relative.json" }).config;
+  assert.equal(config.publicKey, "pk-home");
+});
+
+test("enabled:false and AGY_LANGFUSE_ENABLED disable export before any credential is needed", (t) => {
+  const tmp = makeTempDir(t);
+  const env = isolatedEnv(tmp, KEYS);
+
+  // Config file disables even with valid env credentials and a missing credential file.
+  writeJson(defaultConfigPath(env), { enabled: false, credentialFile: path.join(tmp, "missing.json") });
+  assert.deepEqual(resolveLangfuseConfig(env), { skipped: "disabled" });
+
+  // Env re-enables over the config file.
+  writeJson(defaultConfigPath(env), { enabled: false });
+  assert.equal(resolveLangfuseConfig({ ...env, AGY_LANGFUSE_ENABLED: "true" }).config.publicKey, "pk-lf-env");
+
+  // Env kill switch wins without even parsing a broken config file.
+  fs.writeFileSync(defaultConfigPath(env), "{ broken");
+  for (const value of ["0", "false", "FALSE"]) {
+    assert.deepEqual(resolveLangfuseConfig({ ...env, AGY_LANGFUSE_ENABLED: value }), { skipped: "disabled" });
+  }
+});
+
+test("missing credentials skip quietly, even when other settings are invalid", (t) => {
+  const tmp = makeTempDir(t);
+  const env = isolatedEnv(tmp);
+
+  assert.deepEqual(resolveLangfuseConfig(env), { skipped: "no_credentials" });
+  assert.deepEqual(resolveLangfuseConfig({ ...env, LANGFUSE_PUBLIC_KEY: "pk-only" }), { skipped: "no_credentials" });
+  assert.deepEqual(resolveLangfuseConfig({ ...env, LANGFUSE_SECRET_KEY: "  " }), { skipped: "no_credentials" });
+  assert.deepEqual(
+    resolveLangfuseConfig({ ...env, LANGFUSE_SECRET_KEY: "sk-only", LANGFUSE_BASE_URL: "http://example.com" }),
+    { skipped: "no_credentials" },
+  );
+});
+
+test("unreadable or malformed explicit sources fail with fixed messages that never echo file contents", (t) => {
+  const tmp = makeTempDir(t);
+  const env = isolatedEnv(tmp, KEYS);
+  const leaked = "sk-must-not-leak";
+
+  const cases = [
+    ["explicit config file missing", { AGY_LANGFUSE_CONFIG: path.join(tmp, "nope.json") }, null, /config file/],
+    ["default config file malformed", {}, `{ "secretKey": "${leaked}", `, /Invalid JSON in Langfuse config file/],
+    ["config file not an object", {}, JSON.stringify([leaked]), /expected a JSON object/],
+    ["config field wrong type", {}, JSON.stringify({ captureIo: "no", secretKey: leaked }), /captureIo/],
+    ["timeoutMs not positive", {}, JSON.stringify({ timeoutMs: 0 }), /timeoutMs/],
+    ["credentialFile missing", { LANGFUSE_CREDENTIAL_FILE: path.join(tmp, "missing-cred.json") }, null, /credential file/],
+    ["env boolean invalid", { AGY_LANGFUSE_CAPTURE_IO: "maybe" }, null, /AGY_LANGFUSE_CAPTURE_IO/],
+    ["env timeout invalid", { AGY_LANGFUSE_TIMEOUT_MS: "3s" }, null, /AGY_LANGFUSE_TIMEOUT_MS/],
+  ];
+  for (const [label, extraEnv, configText, expected] of cases) {
+    fs.rmSync(defaultConfigPath(env), { force: true });
+    if (configText !== null) {
+      fs.mkdirSync(path.dirname(defaultConfigPath(env)), { recursive: true });
+      fs.writeFileSync(defaultConfigPath(env), configText);
+    }
+    assert.throws(
+      () => resolveLangfuseConfig({ ...env, ...extraEnv }),
+      (err) => {
+        assert.match(err.message, expected, label);
+        assert.equal(err.message.includes(leaked), false, `${label}: file contents echoed`);
+        assert.equal(err.message.includes("sk-lf-env-secret"), false, `${label}: env secret echoed`);
+        return true;
+      },
+      label,
+    );
+  }
+
+  // Oversized timeouts are clamped below the 10 s hook timeout so the hook can still print {} and exit.
+  fs.rmSync(defaultConfigPath(env), { force: true });
+  assert.equal(resolveLangfuseConfig({ ...env, AGY_LANGFUSE_TIMEOUT_MS: "999999" }).config.timeoutMs, 8000);
+  writeJson(defaultConfigPath(env), { timeoutMs: 10000 });
+  assert.equal(resolveLangfuseConfig(env).config.timeoutMs, 8000);
+  assert.equal(resolveLangfuseConfig({ ...env, AGY_LANGFUSE_TIMEOUT_MS: "8000" }).config.timeoutMs, 8000);
+});
+
+test("baseUrl allows https and loopback http by default and rejects other plain http unless allowInsecureHttp", (t) => {
+  const tmp = makeTempDir(t);
+  const env = isolatedEnv(tmp, KEYS);
+  const resolveUrl = (baseUrl, extra = {}) => resolveLangfuseConfig({ ...env, LANGFUSE_BASE_URL: baseUrl, ...extra }).config.baseUrl;
+
+  assert.equal(resolveUrl("https://cloud.langfuse.com"), "https://cloud.langfuse.com");
+  assert.equal(resolveUrl("https://langfuse.example.com/sub/path/"), "https://langfuse.example.com/sub/path");
+  assert.equal(resolveUrl("http://127.0.0.1:3000"), "http://127.0.0.1:3000");
+  assert.equal(resolveUrl("http://localhost:3000/"), "http://localhost:3000");
+  assert.equal(resolveUrl("http://[::1]:3000"), "http://[::1]:3000");
+
+  assert.throws(() => resolveUrl("http://example.com"), /example\.com/);
+  assert.throws(() => resolveUrl("http://127.0.0.2:3000"), /127\.0\.0\.2/);
+  assert.equal(resolveUrl("http://example.com", { AGY_LANGFUSE_ALLOW_INSECURE_HTTP: "1" }), "http://example.com");
+  writeJson(defaultConfigPath(env), { allowInsecureHttp: true });
+  assert.equal(resolveUrl("http://example.com"), "http://example.com");
+  assert.throws(() => resolveUrl("http://example.com", { AGY_LANGFUSE_ALLOW_INSECURE_HTTP: "0" }), /example\.com/);
+  fs.rmSync(defaultConfigPath(env));
+
+  for (const bad of ["ftp://langfuse.example.com", "not a url", "https://user:pass@langfuse.example.com"]) {
+    assert.throws(
+      () => resolveUrl(bad),
+      (err) => {
+        assert.match(err.message, /Invalid Langfuse baseUrl/);
+        assert.equal(err.message.includes("pass"), false, "embedded password echoed");
+        return true;
+      },
+      bad,
+    );
+  }
+});

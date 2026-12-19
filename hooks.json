@@ -1,0 +1,11 @@
+{
+  "antigravity-langfuse-stop": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/langfuse-stop.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}
