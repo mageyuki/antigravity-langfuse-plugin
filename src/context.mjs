@@ -304,7 +304,7 @@ async function resolvePromptRelease(context, { config, cache, deadline, network 
   let hash;
   try {
     const { bytes } = await readBoundedFile(file, { maxBytes: MAX_LOCAL_FILE_BYTES, deadline });
-    hash = ruleTextHash(bytes.toString("utf8"));
+    hash = ruleTextHash(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
   } catch {
     context.releaseStatus = "unreadable";
     return;

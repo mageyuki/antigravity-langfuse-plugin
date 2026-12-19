@@ -604,6 +604,7 @@ test("a rule file that cannot be read leaves the release out, says so, and never
     ["a FIFO", (file) => makeFifo(file)],
     ["a directory", (file) => fs.mkdirSync(file, { recursive: true })],
     ["over 1 MiB", (file) => writeFile(file, "x".repeat(1048577))],
+    ["invalid UTF-8", (file) => writeFile(file, Buffer.from([0xff, 0xfe, 0x80]))],
   ];
   if (fs.existsSync("/proc/version")) {
     // A file that yields more bytes than it reported when opened, as one that grows while it is
