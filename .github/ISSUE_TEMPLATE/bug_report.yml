@@ -1,0 +1,121 @@
+name: Bug report
+description: Report something that does not work as described in the README.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug.
+
+        **Security vulnerabilities do not belong here.** Report them privately through
+        [GitHub private vulnerability reporting](https://github.com/mageyuki/antigravity-langfuse-plugin/security/advisories/new)
+        (see [SECURITY.md](https://github.com/mageyuki/antigravity-langfuse-plugin/blob/main/SECURITY.md)).
+
+        **This issue will be public.** Never paste real Langfuse keys (`pk-lf-...`, `sk-lf-...`),
+        credential files, `Authorization` headers, or the contents of real conversations
+        (prompts, replies, tool output, transcripts). Replace them with placeholders such as
+        `pk-lf-REDACTED` or a small, made-up example.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What went wrong?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: |
+        How can the problem be reproduced? If you can, include the command and a small,
+        made-up transcript. The README's Troubleshooting section shows how to run the hook
+        by hand.
+      placeholder: |
+        1. Configure the plugin with ...
+        2. Run ...
+        3. See ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead? For example, what arrived (or did not arrive) in Langfuse.
+    validations:
+      required: true
+  - type: input
+    id: plugin-version
+    attributes:
+      label: Plugin version
+      description: Release tag, or the commit of your clone (`git rev-parse --short HEAD`).
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: input
+    id: node-version
+    attributes:
+      label: Node.js version
+      description: Output of `node --version`.
+      placeholder: v22.0.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: e.g. Ubuntu 24.04, macOS 15, Windows 11 with WSL 2
+    validations:
+      required: true
+  - type: input
+    id: antigravity-version
+    attributes:
+      label: Antigravity version
+      description: Optional, if you know it.
+  - type: dropdown
+    id: langfuse-deployment
+    attributes:
+      label: Langfuse deployment
+      options:
+        - Langfuse Cloud
+        - Self-hosted Langfuse
+    validations:
+      required: true
+  - type: input
+    id: langfuse-version
+    attributes:
+      label: Langfuse version or region
+      description: For self-hosted Langfuse, its version. For Langfuse Cloud, the region (for example EU or US).
+      placeholder: e.g. v4.0.0, or Cloud EU
+  - type: textarea
+    id: configuration
+    attributes:
+      label: Relevant configuration
+      description: |
+        Settings you changed from the defaults, for example `captureIo`, `allowInsecureHttp`
+        or `timeoutMs`, and whether `baseUrl` uses `https://` or `http://`.
+        **Remove `publicKey`, `secretKey` and any credential file contents.**
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized stderr output
+      description: |
+        The hook's error lines, which start with `[antigravity-langfuse-stop]`.
+        **Check that they contain no keys, hostnames or paths you want to keep private.**
+      render: text
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Before submitting
+      options:
+        - label: I removed all real Langfuse keys and private conversation content from this report.
+          required: true
+        - label: I searched the existing issues for this problem.
+          required: false
