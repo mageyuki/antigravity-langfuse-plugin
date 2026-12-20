@@ -24,6 +24,13 @@ export const MAX_SKILL_DIRS = 32;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const RELEASE_NAME_RULE =
   'a string of 1 to 200 UTF-8 bytes without control characters or "|", not starting or ending with "/" and without "//"';
+/**
+ * Langfuse environment names that Langfuse stores exactly as given. Langfuse may silently rewrite
+ * any other name (for example lowercase or shorten it) or store it as `default`, which would move
+ * traces out of the environment they were meant for, so only these names are accepted.
+ */
+const ENVIRONMENT_NAME_RE = /^(?!langfuse)[a-z0-9_-]{1,40}$/;
+const ENVIRONMENT_RULE = '1 to 40 lowercase letters, digits, "-" or "_", not starting with "langfuse"';
 /** Configurable names: `[config file / LangfuseConfig key, env var]`. */
 const NAME_FIELDS = [
   ["traceName", "AGY_LANGFUSE_TRACE_NAME"],
@@ -46,12 +53,15 @@ const NAME_FIELDS = [
  *   release?: string,
  *   releasePrompt?: { name: string, file: string },
  *   skillDirs?: string[],
+ *   environment?: string,
  * }} LangfuseConfig
  *
- * `release`, `releasePrompt` and `skillDirs` are present only when configured. At most one of
- * `release` (a fixed value) and `releasePrompt` (a Langfuse prompt name plus the absolute path of
- * the local rule file it is matched against) is set. `skillDirs` holds absolute directory
- * patterns in which a path segment that is exactly `*` matches any one directory.
+ * `release`, `releasePrompt`, `skillDirs` and `environment` are present only when configured.
+ * At most one of `release` (a fixed value) and `releasePrompt` (a Langfuse prompt name plus the
+ * absolute path of the local rule file it is matched against) is set. `skillDirs` holds absolute
+ * directory patterns in which a path segment that is exactly `*` matches any one directory.
+ * `environment` is the Langfuse environment of every exported span (see
+ * `isValidEnvironmentName`).
  */
 
 function trimmedOrNull(value) {
@@ -117,6 +127,17 @@ export function isValidReleaseName(value) {
     !value.endsWith("/") &&
     !value.includes("//")
   );
+}
+
+/**
+ * Whether a value is usable as a Langfuse environment name: an already trimmed string of 1 to 40
+ * lowercase letters, digits, `-` or `_`, not starting with `langfuse`. That is exactly the set of
+ * names Langfuse stores unchanged; nothing is lowercased or otherwise rewritten.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isValidEnvironmentName(value) {
+  return typeof value === "string" && ENVIRONMENT_NAME_RE.test(value);
 }
 
 /**
@@ -355,7 +376,44 @@ function envSkillDirs(env) {
 }
 
 /**
+ * The Langfuse environment, or null when not set. A non-blank `AGY_LANGFUSE_ENVIRONMENT` wins once
+ * trimmed, and the config file's `environment` is then neither read nor validated; an invalid
+ * variable is an error and never falls back to the file. Otherwise the file's `environment`:
+ * absent or `null` -> null; anything else must be a valid name once trimmed, so a blank string
+ * or a non-string throws instead of counting as "not set". Messages name the variable or key,
+ * never the value.
+ *
+ * `LANGFUSE_ENVIRONMENT` and `LANGFUSE_TRACING_ENVIRONMENT` are deliberately never read (other
+ * Langfuse tools set them for their own traces), and neither is an `environment` key in the
+ * credential file.
+ * @param {NodeJS.ProcessEnv} env
+ * @param {Record<string, unknown>} rawFile the parsed config file, `{}` when there is none
+ * @param {string} filePath
+ * @returns {string | null}
+ */
+function resolveEnvironment(env, rawFile, filePath) {
+  const envValue = trimmedOrNull(env.AGY_LANGFUSE_ENVIRONMENT);
+  if (envValue !== null) {
+    if (!isValidEnvironmentName(envValue)) {
+      throw new Error(`Invalid AGY_LANGFUSE_ENVIRONMENT: expected ${ENVIRONMENT_RULE}.`);
+    }
+    return envValue;
+  }
+  const value = rawFile.environment;
+  if (value === undefined || value === null) {
+    return null;
+  }
+  const trimmed = typeof value === "string" ? value.trim() : null;
+  if (!isValidEnvironmentName(trimmed)) {
+    throw fieldError("config file", filePath, "environment", ENVIRONMENT_RULE);
+  }
+  return trimmed;
+}
+
+/**
  * Validate every known config file field up front (unknown top-level keys are ignored).
+ * `environment` is validated later, by `resolveEnvironment`, because a valid
+ * `AGY_LANGFUSE_ENVIRONMENT` makes it irrelevant.
  * @param {Record<string, unknown>} file
  * @param {string} filePath
  */
@@ -395,6 +453,7 @@ function normalizeConfigFile(file, filePath) {
 /**
  * Resolve the exporter configuration from env vars, the optional config file and an optional
  * credential file. Precedence for every field: env var > config file > credential file > default.
+ * The credential file supplies only `baseUrl`, `publicKey` and `secretKey`.
  *
  * Returns `{ skipped: "disabled" }` when export is turned off, `{ skipped: "no_credentials" }`
  * when no public/secret key pair is configured (the quiet "not set up" state), or `{ config }`.
@@ -456,8 +515,10 @@ export function resolveLangfuseConfig(env = process.env) {
     names[key] = trimmedOrNull(env[envName]) ?? file.names[key] ?? DEFAULT_NAMES[key];
   }
 
-  // Release and skill settings are added only when configured, so an installation without
-  // them resolves to exactly the same configuration as before these settings existed.
+  // Release, skill and environment settings are added only when configured, so an installation
+  // without them resolves to exactly the same configuration as before these settings existed.
+  // Their environment variables and the config file's `environment` are only checked now, so a
+  // disabled exporter or missing credentials still skip quietly.
   // `LANGFUSE_RELEASE` is deliberately never read: other Langfuse tools set it for themselves.
   const configDir = path.dirname(configLocation.path);
   const context = {};
@@ -479,6 +540,10 @@ export function resolveLangfuseConfig(env = process.env) {
     envSkillDirs(env) ?? (file.skillDirs ? file.skillDirs.map((dir) => path.resolve(configDir, expandHome(dir, env))) : null);
   if (skillDirs !== null) {
     context.skillDirs = skillDirs;
+  }
+  const environment = resolveEnvironment(env, rawFile, configLocation.path);
+  if (environment !== null) {
+    context.environment = environment;
   }
 
   return {

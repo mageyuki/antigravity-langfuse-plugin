@@ -165,6 +165,11 @@ test("missing credentials skip quietly, even when other settings are invalid", (
     resolveLangfuseConfig({ ...env, LANGFUSE_SECRET_KEY: "sk-only", LANGFUSE_BASE_URL: "http://example.com" }),
     { skipped: "no_credentials" },
   );
+
+  // The environment is only resolved once credentials are found.
+  writeJson(defaultConfigPath(env), { environment: 123 });
+  assert.deepEqual(resolveLangfuseConfig(env), { skipped: "no_credentials" });
+  assert.deepEqual(resolveLangfuseConfig({ ...env, AGY_LANGFUSE_ENVIRONMENT: "Bad" }), { skipped: "no_credentials" });
 });
 
 test("unreadable or malformed explicit sources fail with fixed messages that never echo file contents", (t) => {
@@ -175,6 +180,12 @@ test("unreadable or malformed explicit sources fail with fixed messages that nev
   const cases = [
     ["explicit config file missing", { AGY_LANGFUSE_CONFIG: path.join(tmp, "nope.json") }, null, /config file/],
     ["default config file malformed", {}, `{ "secretKey": "${leaked}", `, /Invalid JSON in Langfuse config file/],
+    [
+      "default config file malformed, even with a valid AGY_LANGFUSE_ENVIRONMENT",
+      { AGY_LANGFUSE_ENVIRONMENT: "prod" },
+      `{ "secretKey": "${leaked}", `,
+      /Invalid JSON in Langfuse config file/,
+    ],
     ["config file not an object", {}, JSON.stringify([leaked]), /expected a JSON object/],
     ["config field wrong type", {}, JSON.stringify({ captureIo: "no", secretKey: leaked }), /captureIo/],
     ["timeoutMs not positive", {}, JSON.stringify({ timeoutMs: 0 }), /timeoutMs/],
@@ -240,16 +251,23 @@ test("baseUrl allows https and loopback http by default and rejects other plain 
   }
 });
 
-test("release, releasePrompt and skillDirs are absent unless configured, and resolve ~ and relative paths from the config file", (t) => {
+test("release, releasePrompt, skillDirs and environment are absent unless configured; paths resolve from the config file and env vars win", (t) => {
   const tmp = makeTempDir(t);
   const env = isolatedEnv(tmp, KEYS);
   const configDir = path.dirname(defaultConfigPath(env));
 
-  // LANGFUSE_RELEASE belongs to other Langfuse tools and is never read.
-  const plain = resolveLangfuseConfig({ ...env, LANGFUSE_RELEASE: "other-tool@7" }).config;
-  for (const key of ["release", "releasePrompt", "skillDirs"]) {
+  // LANGFUSE_RELEASE, LANGFUSE_ENVIRONMENT and LANGFUSE_TRACING_ENVIRONMENT belong to other
+  // Langfuse tools and are never read.
+  const otherTools = { LANGFUSE_RELEASE: "other-tool@7", LANGFUSE_ENVIRONMENT: "other-env", LANGFUSE_TRACING_ENVIRONMENT: "other-env" };
+  const plain = resolveLangfuseConfig({ ...env, ...otherTools }).config;
+  for (const key of ["release", "releasePrompt", "skillDirs", "environment"]) {
     assert.equal(Object.hasOwn(plain, key), false, `${key} must be absent by default`);
   }
+  // A null environment means "not set", and the credential file never supplies one.
+  const credentialPath = path.join(tmp, "creds", "lf.json");
+  writeJson(credentialPath, { publicKey: "pk-cred", secretKey: "sk-cred", environment: "cred-env" });
+  writeJson(defaultConfigPath(env), { credentialFile: credentialPath, environment: null });
+  assert.equal(Object.hasOwn(resolveLangfuseConfig({ ...env, ...otherTools }).config, "environment"), false);
 
   writeJson(defaultConfigPath(env), { release: "  my-app@1.2.3  " });
   assert.equal(resolveLangfuseConfig(env).config.release, "my-app@1.2.3");
@@ -279,9 +297,20 @@ test("release, releasePrompt and skillDirs are absent unless configured, and res
   config = resolveLangfuseConfig({ ...env, AGY_LANGFUSE_SKILL_DIRS: `${d}~/a${d}${d} /abs/b ${d}` }).config;
   assert.deepEqual(config.skillDirs, [path.join(env.HOME, "a"), "/abs/b"]);
   assert.deepEqual(resolveLangfuseConfig({ ...env, AGY_LANGFUSE_SKILL_DIRS: "rel/dir" }).config.skillDirs, [path.resolve("rel/dir")]);
+
+  // environment is trimmed. A valid AGY_LANGFUSE_ENVIRONMENT wins and makes the config file's
+  // value irrelevant, even an invalid one; a blank one counts as unset.
+  writeJson(defaultConfigPath(env), { environment: "  staging_2  " });
+  assert.equal(resolveLangfuseConfig(env).config.environment, "staging_2");
+  assert.equal(resolveLangfuseConfig({ ...env, AGY_LANGFUSE_ENVIRONMENT: " prod-1 " }).config.environment, "prod-1");
+  assert.equal(resolveLangfuseConfig({ ...env, AGY_LANGFUSE_ENVIRONMENT: "   " }).config.environment, "staging_2");
+  for (const invalid of [123, "Bad"]) {
+    writeJson(defaultConfigPath(env), { environment: invalid });
+    assert.equal(resolveLangfuseConfig({ ...env, AGY_LANGFUSE_ENVIRONMENT: "prod" }).config.environment, "prod", String(invalid));
+  }
 });
 
-test("invalid release and skill settings are rejected with messages that never echo the value", (t) => {
+test("invalid release, environment and skill settings are rejected with messages that never echo the value", (t) => {
   const tmp = makeTempDir(t);
   const env = isolatedEnv(tmp, KEYS);
   const leaked = "sk-must-not-leak";
@@ -317,6 +346,19 @@ test("invalid release and skill settings are rejected with messages that never e
     ["skillDirs with 33 elements", { skillDirs: Array.from({ length: 33 }, (_, i) => `d${i}`) }, {}, /"skillDirs"/],
     ["config file checked even when the env overrides it", { release: `${leaked}|x` }, { AGY_LANGFUSE_RELEASE: "ok" }, /"release"/],
     ["env release invalid", {}, { AGY_LANGFUSE_RELEASE: `${leaked}|x` }, /AGY_LANGFUSE_RELEASE/],
+    ["environment a number", { environment: 123 }, {}, /"environment"/],
+    ["environment a boolean", { environment: true }, {}, /"environment"/],
+    ["environment an object", { environment: { [leaked]: 1 } }, {}, /"environment"/],
+    // A blank environment is a mistake, not "no environment".
+    ["environment empty", { environment: "" }, {}, /"environment"/],
+    ["environment blank", { environment: "   " }, {}, /"environment"/],
+    // Langfuse may silently rewrite these or store them as "default", so they are errors instead.
+    ["environment with uppercase", { environment: `${leaked}X` }, {}, /"environment"/],
+    ["environment over 40 characters", { environment: `${leaked}${"a".repeat(41 - leaked.length)}` }, {}, /"environment"/],
+    ["environment starting with langfuse", { environment: `langfuse-${leaked}` }, {}, /"environment"/],
+    ["environment with a forbidden character", { environment: `${leaked}.x` }, {}, /"environment"/],
+    // An invalid env value never falls back to the config file.
+    ["env environment invalid next to a valid file value", { environment: "staging" }, { AGY_LANGFUSE_ENVIRONMENT: `${leaked}X` }, /AGY_LANGFUSE_ENVIRONMENT/],
     ["env skill dirs naming no directory", {}, { AGY_LANGFUSE_SKILL_DIRS: `${path.delimiter}${path.delimiter}` }, /AGY_LANGFUSE_SKILL_DIRS/],
     [
       "env skill dirs with 33 directories",
@@ -338,11 +380,16 @@ test("invalid release and skill settings are rejected with messages that never e
     );
   }
 
-  // Exactly 200 bytes and exactly 32 directories are still accepted.
-  writeJson(defaultConfigPath(env), { release: "é".repeat(100), skillDirs: Array.from({ length: 32 }, (_, i) => `d${i}`) });
+  // Exactly 200 bytes, exactly 32 directories and exactly 40 characters are still accepted.
+  writeJson(defaultConfigPath(env), {
+    release: "é".repeat(100),
+    skillDirs: Array.from({ length: 32 }, (_, i) => `d${i}`),
+    environment: "e".repeat(40),
+  });
   const { config } = resolveLangfuseConfig(env);
   assert.equal(config.release, "é".repeat(100));
   assert.equal(config.skillDirs.length, 32);
+  assert.equal(config.environment, "e".repeat(40));
 
   // A disabled exporter and missing credentials still win over invalid release settings.
   writeJson(defaultConfigPath(env), { enabled: false, release: "a|b", skillDirs: [] });
