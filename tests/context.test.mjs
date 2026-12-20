@@ -265,9 +265,12 @@ test("rule and skill file hashes match the shared test vectors", () => {
   assert.equal(skillFileHash(S1_SKILL), S1_SHA256_BASE64);
 });
 
-test("without release or skill settings nothing extra is read, requested or exported", async (t) => {
-  // LANGFUSE_RELEASE belongs to other Langfuse tools; a skills directory exists but is not configured.
-  const s = await setup(t, { env: { LANGFUSE_RELEASE: "other-tool@7" } });
+test("without release, environment or skill settings nothing extra is read, requested or exported", async (t) => {
+  // LANGFUSE_RELEASE and LANGFUSE_(TRACING_)ENVIRONMENT belong to other Langfuse tools; a skills
+  // directory exists but is not configured.
+  const s = await setup(t, {
+    env: { LANGFUSE_RELEASE: "other-tool@7", LANGFUSE_ENVIRONMENT: "other-env", LANGFUSE_TRACING_ENVIRONMENT: "other-env" },
+  });
   writeFile(path.join(s.skillsDir, "alpha", "SKILL.md"), S1_SKILL);
 
   const { result, gets, spans } = await s.stop();
@@ -276,40 +279,65 @@ test("without release or skill settings nothing extra is read, requested or expo
   for (const span of spans) {
     const keys = Object.keys(attrValues(span));
     assert.deepEqual(
-      keys.filter((key) => key === "langfuse.release" || key === SKILLS_ATTRIBUTE || key.endsWith("releaseStatus")),
+      keys.filter(
+        (key) => key === "langfuse.release" || key === "langfuse.environment" || key === SKILLS_ATTRIBUTE || key.endsWith("releaseStatus"),
+      ),
       [],
     );
   }
   assert.equal(fs.existsSync(s.lookupDir), false, "no lookup cache is created");
 });
 
+/** A turn that starts a subagent: all four span kinds, for the root and for the subagent. */
+const DELEGATING_STOP = {
+  entries: [
+    userInput(0, 0, "Delegate"),
+    plannerResponse(1, 1, { tool_calls: [toolCall("invoke_subagent", { Prompt: "Build", Role: "Builder", TypeName: "self" })] }),
+    toolResult(2, 2, invokeResultBody("child-fixed")),
+    plannerResponse(3, 4, { content: "Started." }),
+  ],
+  children: {
+    "child-fixed": (parentId) => [
+      systemMessage(0, 3, parentId, "Build"),
+      plannerResponse(1, 3, { tool_calls: [toolCall("run_command", { CommandLine: "make" })] }),
+      toolResult(2, 5, "ok"),
+    ],
+  },
+};
+const DELEGATING_SPAN_TYPES = ["agent", "generation", "tool", "generation", "agent", "generation", "tool"];
+
 test("a fixed release is set on every span without any lookup or status, with or without captureIo", async (t) => {
   for (const captureIo of [true, false]) {
     const s = await setup(t, { configFile: { release: "my-app@1.2.3", captureIo } });
-    const { result, gets, spans } = await s.stop({
-      entries: [
-        userInput(0, 0, "Delegate"),
-        plannerResponse(1, 1, { tool_calls: [toolCall("invoke_subagent", { Prompt: "Build", Role: "Builder", TypeName: "self" })] }),
-        toolResult(2, 2, invokeResultBody("child-fixed")),
-        plannerResponse(3, 4, { content: "Started." }),
-      ],
-      children: {
-        "child-fixed": (parentId) => [
-          systemMessage(0, 3, parentId, "Build"),
-          plannerResponse(1, 3, { tool_calls: [toolCall("run_command", { CommandLine: "make" })] }),
-          toolResult(2, 5, "ok"),
-        ],
-      },
-    });
+    const { result, gets, spans } = await s.stop(DELEGATING_STOP);
     assert.equal(result.synced, true, result.error);
-    assert.deepEqual(
-      spans.map(typeOf),
-      ["agent", "generation", "tool", "generation", "agent", "generation", "tool"],
-      "turn, generations, tool and the subagent's span, generation and tool",
-    );
+    assert.deepEqual(spans.map(typeOf), DELEGATING_SPAN_TYPES, "turn, generations, tool and the subagent's span, generation and tool");
     assertRelease(spans, "my-app@1.2.3", undefined, `captureIo ${captureIo}`);
     assert.deepEqual(gets, []);
     assert.equal(fs.existsSync(s.lookupDir), false);
+  }
+});
+
+test("a configured environment is set on every span, with or without captureIo", async (t) => {
+  for (const captureIo of [true, false]) {
+    const s = await setup(t, { configFile: { environment: "test-env", captureIo } });
+    const { result, gets, spans } = await s.stop(DELEGATING_STOP);
+    assert.equal(result.synced, true, result.error);
+    assert.deepEqual(spans.map(typeOf), DELEGATING_SPAN_TYPES, "turn, generations, tool and the subagent's span, generation and tool");
+    spans.forEach((span, i) => {
+      const attrs = attrValues(span);
+      assert.equal(attrs["langfuse.environment"], "test-env", `captureIo ${captureIo}: environment of span ${i}`);
+      if (!captureIo) {
+        // The environment never brings conversation content along with it.
+        const ioKeys = ["langfuse.observation.input", "langfuse.observation.output", "langfuse.trace.input", "langfuse.trace.output"];
+        assert.deepEqual(
+          ioKeys.filter((key) => Object.hasOwn(attrs, key)),
+          [],
+          `captureIo false: input/output on span ${i}`,
+        );
+      }
+    });
+    assert.deepEqual(gets, []);
   }
 });
 

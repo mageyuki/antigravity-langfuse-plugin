@@ -97,7 +97,9 @@ environment variable overrides it. For example, `"captureIo": "no"` is an error 
 `AGY_LANGFUSE_CAPTURE_IO` is set. The exception is a disabled exporter: with
 `AGY_LANGFUSE_ENABLED=0` the config file is not even read, and with `"enabled": false` in
 the config file the export is skipped right away, without checking the remaining keys or
-looking for credentials.
+looking for credentials. `environment` is the other exception: a valid
+`AGY_LANGFUSE_ENVIRONMENT` makes the config file's value irrelevant, so it is not checked (see
+[Environment](#environment)).
 
 | Config file key | Environment variable | Default | Meaning |
 | --- | --- | --- | --- |
@@ -116,6 +118,7 @@ looking for credentials.
 | `release` | `AGY_LANGFUSE_RELEASE` | none | A fixed release value set on every span (see [Release](#release)). |
 | `releasePrompt` | none | none | `{ "name", "file" }`: use the Langfuse prompt version of a local rule file as the release (see [Release](#release)). |
 | `skillDirs` | `AGY_LANGFUSE_SKILL_DIRS` | none | Directories whose skills are reported as available (see [Available skills](#available-skills)). |
+| `environment` | `AGY_LANGFUSE_ENVIRONMENT` | none (Langfuse shows `default`) | Langfuse environment set on every span (see [Environment](#environment)). |
 
 The `8000` ms ceiling applies to the HTTP requests to Langfuse only: the export, plus the
 lookups that `releasePrompt` and `skillDirs` need. Those lookups, together with the local file
@@ -229,6 +232,39 @@ in the config file.
   so keys never travel unencrypted across a network by accident. To send to another host
   over plain HTTP (for example a self-hosted instance on a trusted private network), set
   `allowInsecureHttp: true` or `AGY_LANGFUSE_ALLOW_INSECURE_HTTP=1`.
+
+## Environment
+
+Langfuse can keep traces of different environments apart, for example production and test
+traffic, and its dashboards and evaluation rules can be limited to one environment.
+`"environment": "production"` or `AGY_LANGFUSE_ENVIRONMENT=production` makes the plugin set
+`langfuse.environment` on **every** span it exports (turn, generation, tool and subagent
+spans). Without either, no environment is sent and Langfuse shows the traces under `default`,
+exactly as before this setting existed.
+
+- **Allowed names.** After trimming, 1 to 40 lowercase letters, digits, `-` or `_`, not
+  starting with `langfuse`. These are the names Langfuse stores exactly as given. Langfuse
+  may silently rewrite any other name (for example lowercase or shorten it) or store it as
+  `default`, so your traces would not land in the environment you set. The plugin therefore
+  treats any other name as an error. Nothing is lowercased for you: `Production` is an error.
+  An empty or blank `"environment"` in the config file is an error too; leave the key out (or
+  set it to `null`) instead.
+- **Which value wins.** A non-empty `AGY_LANGFUSE_ENVIRONMENT` wins, and the config file's
+  `environment` is then ignored, even when it is invalid. An invalid
+  `AGY_LANGFUSE_ENVIRONMENT` is an error; it never falls back to the config file. An empty or
+  whitespace-only `AGY_LANGFUSE_ENVIRONMENT` counts as unset, like every other empty
+  environment variable, so the config file's `environment` is used. The credential file is
+  never used for the environment.
+- **Errors.** An invalid environment is a configuration error like any other: the hook logs
+  which setting is wrong (never its value) and exports nothing until it is fixed. A disabled
+  exporter or missing credentials still skip quietly.
+- **Not conversation content.** The environment is sent with `captureIo: false` too.
+- **Turns sent again.** A turn that is sent again (see
+  [Delivery guarantees](#delivery-guarantees)) carries the environment configured at the time
+  it is sent, not the one in effect when it was first sent.
+- **Other tools' variables.** The plugin deliberately does not read `LANGFUSE_ENVIRONMENT` or
+  `LANGFUSE_TRACING_ENVIRONMENT`: other Langfuse tools on the same machine set them for their
+  own traces, and they would leak into Antigravity's traces.
 
 ## Release
 
@@ -450,7 +486,9 @@ pattern, one level deeper.
 Every span has `langfuse.session.id` and `session.id` set to the Antigravity
 `conversationId` of the conversation the user is talking to, so a conversation and all of
 its subagents form one Langfuse session. When a release is configured, every span also has
-`langfuse.release` (see [Release](#release)); it is not repeated in the tables below.
+`langfuse.release` (see [Release](#release)), and when an environment is configured, every
+span also has `langfuse.environment` (see [Environment](#environment)); neither is repeated in
+the tables below.
 
 Captured text has a size limit in UTF-8 bytes. Longer text is cut on a character boundary and
 ends with a line `[truncated by antigravity-langfuse-plugin: <n> bytes total]`, where `<n>`
@@ -582,7 +620,8 @@ subagent instructions, replies, roles and conversation IDs.
 
 The release is not conversation content: `langfuse.release` and `releaseStatus` are sent
 with `captureIo: false` too. They consist of the release value or prompt name you configured
-plus a version number or a hash of your rule file.
+plus a version number or a hash of your rule file. The same holds for `langfuse.environment`,
+which is the environment name you configured.
 
 ### Subagents
 
@@ -764,7 +803,7 @@ cursor file.
   directories you named and the text files of the skills in them that Langfuse lists. These
   files are opened without blocking, must be regular files and are read up to 1 MiB each.
 - Error messages never include Langfuse response bodies, config file contents, the values
-  of your release settings or your stdin payload.
+  of your release and environment settings or your stdin payload.
 - The plugin makes no network requests other than the export and the lookups listed above,
   none but the export unless `releasePrompt` or `skillDirs` is configured, and none at all
   when it is disabled or has no credentials.
@@ -790,7 +829,8 @@ A successful export prints only `{}`. Common messages:
 | `Langfuse OTLP export timed out after 3000ms.` | Raise `timeoutMs` (up to `8000`, the ceiling that keeps the hook inside its 10-second limit). The turns are retried on the next `Stop`. |
 | `Invalid JSON in Langfuse config file ...` | Fix the JSON syntax in the named file. |
 | `Cannot read Langfuse credential file ...` | The configured credential file is missing or unreadable. |
-| `Invalid Langfuse config file ...: "release" must be ...` (or `"releasePrompt..."`, `"skillDirs"`) | Fix the named key; see [Release](#release) and [Available skills](#available-skills) for the allowed values. Nothing is exported until it is fixed. |
+| `Invalid Langfuse config file ...: "release" must be ...` (or `"releasePrompt..."`, `"skillDirs"`, `"environment"`) | Fix the named key; see [Release](#release), [Available skills](#available-skills) and [Environment](#environment) for the allowed values. Nothing is exported until it is fixed. |
+| `Invalid AGY_LANGFUSE_ENVIRONMENT: ...` | Fix or unset the variable in the environment Antigravity runs in; see [Environment](#environment). It never falls back to the config file. |
 | *(spans show `releaseStatus: unavailable` or `unreadable`, or a skill has no `version`)* | Not an error: see the table in [Release](#release) and [How a skill's version is found](#how-a-skills-version-is-found). |
 
 Turns that already exported are not sent again, even after you fix a problem in your

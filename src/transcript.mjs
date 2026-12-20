@@ -643,6 +643,8 @@ function extractInvokedConversationId(body) {
  * and on each `DONE` `read_file` tool span whose `Path` lies inside an available skill's
  * directory (see `isAvailableSkillPath`, names from `skillNames`); tool arguments are exported
  * unchanged either way.
+ *
+ * `options.environment` is set as `langfuse.environment` on every span, whatever `captureIo` is.
  * @param {Array<TranscriptTurn | SubagentSegment>} groups
  * @param {{
  *   conversationId: string,
@@ -665,6 +667,7 @@ function extractInvokedConversationId(body) {
  *   anchors?: Array<SegmentAnchor | null | undefined>,
  *   publicKey?: string,
  *   secretKey?: string,
+ *   environment?: string,
  *   exportContext?: { release?: string, releaseStatus?: string, skillsAvailableJson?: string, skillNames?: string[] },
  * }} [options]
  * @returns {{ units: ConversationUnit[], index: ConversationIndex }}
@@ -693,6 +696,8 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
   const exportContext = options.exportContext && typeof options.exportContext === "object" ? options.exportContext : {};
   const release = nonEmptyString(redact(exportContext.release));
   const releaseAttributes = release ? { "langfuse.release": release } : {};
+  const environment = nonEmptyString(options.environment);
+  const environmentAttributes = environment ? { "langfuse.environment": environment } : {};
   const releaseStatus = nonEmptyString(exportContext.releaseStatus);
   const skillsAvailableJson = captureIo ? nonEmptyString(exportContext.skillsAvailableJson) : null;
   const skillsAttributes = skillsAvailableJson ? { [SKILLS_AVAILABLE_ATTRIBUTE]: skillsAvailableJson } : {};
@@ -853,6 +858,7 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
           attributes: {
             ...sessionAttributes,
             ...releaseAttributes,
+            ...environmentAttributes,
             "langfuse.observation.type": "agent",
             ...(captureIo
               ? { "langfuse.observation.input": input, "langfuse.observation.output": finalReply, ...tagAttributes }
@@ -887,6 +893,7 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
             "langfuse.trace.name": traceName,
             ...sessionAttributes,
             ...releaseAttributes,
+            ...environmentAttributes,
             "langfuse.observation.type": "agent",
             ...(captureIo
               ? {
@@ -981,6 +988,7 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
           attributes: {
             ...sessionAttributes,
             ...releaseAttributes,
+            ...environmentAttributes,
             "langfuse.observation.type": "generation",
             ...skillsAttributes,
             "langfuse.observation.model.name": parsedModel.model,
@@ -1038,6 +1046,7 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
           attributes: {
             ...sessionAttributes,
             ...releaseAttributes,
+            ...environmentAttributes,
             "langfuse.observation.type": "tool",
             ...(tool.readsAvailableSkill ? skillsAttributes : {}),
             ...(captureIo
@@ -1084,7 +1093,8 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
 /**
  * Build the OTLP spans of a root conversation's turns: for every new unit (see
  * `buildConversationUnits`) its turn root span (once per turn, first) followed by the unit's span.
- * Kept for callers of the original API.
+ * Kept for callers of the original API. `options.environment` is set as `langfuse.environment`
+ * on every span, whatever `captureIo` is.
  * @param {TranscriptTurn[]} turns
  * @param {{ conversationId: string, workspacePaths?: string[], modelName?: string, lastUserInput?: string }} context
  * @param {{
@@ -1094,6 +1104,7 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
  *   agentName?: string,
  *   captureIo?: boolean,
  *   afterStepIndex?: number,
+ *   environment?: string,
  * }} [options]
  * @returns {{ spans: Array<Record<string, unknown>>, emittedTurns: number, maxStepIndex: number | null }}
  *   `maxStepIndex` is the highest exported step (null when nothing is new)
