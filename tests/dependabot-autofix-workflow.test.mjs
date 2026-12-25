@@ -123,7 +123,7 @@ function git(cwd, args, extraEnv = {}) {
   });
 }
 
-function createTempRepo(t) {
+function createTempRepo(t, { checkoutRef = "v5", setupNodeRef = "v5" } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "autofix-roundtrip-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -155,8 +155,8 @@ function createTempRepo(t) {
       "  test:",
       "    runs-on: ubuntu-latest",
       "    steps:",
-      "      - uses: actions/checkout@v5",
-      "      - uses: actions/setup-node@v5",
+      `      - uses: actions/checkout@${checkoutRef}`,
+      `      - uses: actions/setup-node@${setupNodeRef}`,
       "        with:",
       "          node-version: 22",
       "      - run: npm test",
@@ -179,8 +179,8 @@ function createTempRepo(t) {
   return { dir, workRepo, publishRepo, baseSha };
 }
 
-function roundTripValidate(t, mutateWorkRepo) {
-  const { dir, workRepo, publishRepo, baseSha } = createTempRepo(t);
+function roundTripValidate(t, mutateWorkRepo, repoOptions) {
+  const { dir, workRepo, publishRepo, baseSha } = createTempRepo(t, repoOptions);
   mutateWorkRepo(workRepo);
 
   const tmpIndex = path.join(dir, "candidate.index");
@@ -760,5 +760,87 @@ test("temp git repo round-trip: rejects every class of ci.yml structural tamperi
       fs.writeFileSync(path.join(repo, ".github", "workflows", "ci.yml"), `${content}\n`);
     });
     assert.equal(res.ok, false, `must reject ci.yml tampering: ${label}`);
+  }
+});
+
+test("temp git repo round-trip: enforces full vX.Y.Z semver upgrades and rejects minor/patch downgrades or precision loss", (t) => {
+  const fullSemverBase = { checkoutRef: "v7.0.1", setupNodeRef: "v7.2.0" };
+
+  // Patch + minor upgrades in full vX.Y.Z format are allowed.
+  const minorPatchUpgrade = roundTripValidate(
+    t,
+    (repo) => {
+      const ciPath = path.join(repo, ".github", "workflows", "ci.yml");
+      const updated = fs
+        .readFileSync(ciPath, "utf8")
+        .replace("actions/checkout@v7.0.1", "actions/checkout@v7.0.2")
+        .replace("actions/setup-node@v7.2.0", "actions/setup-node@v7.3.0");
+      fs.writeFileSync(ciPath, updated);
+    },
+    fullSemverBase,
+  );
+  assert.equal(minorPatchUpgrade.ok, true, `unexpected errors: ${minorPatchUpgrade.errors.join("; ")}`);
+
+  // Major upgrade preserving full vX.Y.Z format is allowed.
+  const majorUpgrade = roundTripValidate(
+    t,
+    (repo) => {
+      const ciPath = path.join(repo, ".github", "workflows", "ci.yml");
+      const updated = fs
+        .readFileSync(ciPath, "utf8")
+        .replace("actions/setup-node@v7.2.0", "actions/setup-node@v8.0.0");
+      fs.writeFileSync(ciPath, updated);
+    },
+    fullSemverBase,
+  );
+  assert.equal(majorUpgrade.ok, true, `unexpected errors: ${majorUpgrade.errors.join("; ")}`);
+
+  // Minor downgrade (v7.2.0 -> v7.1.0) is rejected.
+  const minorDowngrade = roundTripValidate(
+    t,
+    (repo) => {
+      const ciPath = path.join(repo, ".github", "workflows", "ci.yml");
+      const updated = fs
+        .readFileSync(ciPath, "utf8")
+        .replace("actions/setup-node@v7.2.0", "actions/setup-node@v7.1.0");
+      fs.writeFileSync(ciPath, updated);
+    },
+    fullSemverBase,
+  );
+  assert.equal(minorDowngrade.ok, false, "must reject minor downgrade v7.2.0 -> v7.1.0");
+  assert.match(minorDowngrade.errors.join("\n"), /downgrad/i);
+
+  // Patch downgrade (v7.0.1 -> v7.0.0) is rejected.
+  const patchDowngrade = roundTripValidate(
+    t,
+    (repo) => {
+      const ciPath = path.join(repo, ".github", "workflows", "ci.yml");
+      const updated = fs
+        .readFileSync(ciPath, "utf8")
+        .replace("actions/checkout@v7.0.1", "actions/checkout@v7.0.0");
+      fs.writeFileSync(ciPath, updated);
+    },
+    fullSemverBase,
+  );
+  assert.equal(patchDowngrade.ok, false, "must reject patch downgrade v7.0.1 -> v7.0.0");
+  assert.match(patchDowngrade.errors.join("\n"), /downgrad/i);
+
+  // Precision loss back to major-only tag (v7.2.0 -> v7, v7.2.0 -> v8, v7.0.0 -> v7) is rejected.
+  for (const [label, base, from, to] of [
+    ["same major with non-zero minor (v7.2.0 -> v7)", fullSemverBase, "actions/setup-node@v7.2.0", "actions/setup-node@v7"],
+    ["higher major shortened (v7.2.0 -> v8)", fullSemverBase, "actions/setup-node@v7.2.0", "actions/setup-node@v8"],
+    ["equal numeric tuple shortened (v7.0.0 -> v7)", { checkoutRef: "v7.0.1", setupNodeRef: "v7.0.0" }, "actions/setup-node@v7.0.0", "actions/setup-node@v7"],
+  ]) {
+    const res = roundTripValidate(
+      t,
+      (repo) => {
+        const ciPath = path.join(repo, ".github", "workflows", "ci.yml");
+        const updated = fs.readFileSync(ciPath, "utf8").replace(from, to);
+        fs.writeFileSync(ciPath, updated);
+      },
+      base,
+    );
+    assert.equal(res.ok, false, `must reject precision loss: ${label}`);
+    assert.match(res.errors.join("\n"), /shortening|major-only/i);
   }
 });

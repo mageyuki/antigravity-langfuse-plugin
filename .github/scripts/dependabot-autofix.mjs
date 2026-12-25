@@ -10,7 +10,7 @@ const RAW_DIFF_RE = /^:([0-7]{6})\s+([0-7]{6})\s+[0-9a-f]+\s+[0-9a-f]+\s+([A-Z][
 const CHECKOUT_ACTION_RE = /^actions\/checkout@(?:v\d+(?:\.\d+\.\d+)?|[0-9a-f]{40})$/;
 const SETUP_NODE_ACTION_RE = /^actions\/setup-node@(?:v\d+(?:\.\d+\.\d+)?|[0-9a-f]{40})$/;
 const ACTION_REF_RE = /^(actions\/(?:checkout|setup-node))@([A-Za-z0-9._-]+)$/;
-const SEMVER_TAG_RE = /^v(\d+)(?:\.\d+\.\d+)?$/;
+const SEMVER_TAG_RE = /^v(\d+)(?:\.(\d+)\.(\d+))?$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const TEST_SKIP_RE = /\btest\.skip\b|\bit\.skip\b|\bdescribe\.skip\b|\bskip\s*:\s*true\b/;
 
@@ -234,6 +234,24 @@ function parseBlockMapping(lines, expectedIndent, contextLabel, errors) {
     i = j - 1;
   }
   return entries;
+}
+
+function parseSemverTag(ref) {
+  const m = ref.match(SEMVER_TAG_RE);
+  if (!m) return null;
+  const isFull = m[2] !== undefined;
+  return {
+    major: Number(m[1]),
+    minor: isFull ? Number(m[2]) : 0,
+    patch: isFull ? Number(m[3]) : 0,
+    isFull,
+  };
+}
+
+function compareSemverTags(a, b) {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  return a.patch - b.patch;
 }
 
 function extractActionRefs(ymlText) {
@@ -569,17 +587,21 @@ function validateCiWorkflowYml(ymlText, baseCiYml = null) {
     }
     if (candRef === baseRef) continue;
 
-    const baseSemver = baseRef.match(SEMVER_TAG_RE);
-    const candSemver = candRef.match(SEMVER_TAG_RE);
+    const baseSemver = parseSemverTag(baseRef);
+    const candSemver = parseSemverTag(candRef);
     if (!baseSemver || !candSemver) {
       errors.push(
-        `Replacing ${action}@${baseRef} with ${action}@${candRef} in .github/workflows/ci.yml is forbidden (only @v<major> upgrades or identical refs are allowed).`,
+        `Replacing ${action}@${baseRef} with ${action}@${candRef} in .github/workflows/ci.yml is forbidden (only semver tag upgrades or identical refs are allowed).`,
       );
       continue;
     }
-    const baseMajor = Number(baseSemver[1]);
-    const candMajor = Number(candSemver[1]);
-    if (candMajor < baseMajor) {
+    if (baseSemver.isFull && !candSemver.isFull) {
+      errors.push(
+        `Shortening ${action} from full semver ${baseRef} to major-only ${candRef} in .github/workflows/ci.yml is forbidden.`,
+      );
+      continue;
+    }
+    if (compareSemverTags(candSemver, baseSemver) < 0) {
       errors.push(
         `Downgrading or reverting ${action} from ${baseRef} to ${candRef} in .github/workflows/ci.yml is forbidden.`,
       );
