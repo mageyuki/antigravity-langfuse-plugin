@@ -12,6 +12,7 @@ import {
 } from "../.github/scripts/dependabot-autofix.mjs";
 
 const WORKFLOW_URL = new URL("../.github/workflows/dependabot-autofix.yml", import.meta.url);
+const CI_WORKFLOW_URL = new URL("../.github/workflows/ci.yml", import.meta.url);
 
 function loadWorkflow() {
   return fs.readFileSync(WORKFLOW_URL, "utf8");
@@ -56,6 +57,7 @@ function parseSteps(jobLines) {
     const parsed = {
       name: "",
       uses: "",
+      rawUses: "",
       with: {},
       env: {},
       run: "",
@@ -71,6 +73,7 @@ function parseSteps(jobLines) {
       if (key === "name") {
         parsed.name = val.replace(/^["']|["']$/g, "");
       } else if (key === "uses") {
+        parsed.rawUses = val;
         parsed.uses = val.replace(/\s+#.*$/, "").trim();
       } else if (key === "with" || key === "env") {
         let j = i + 1;
@@ -300,17 +303,6 @@ test("workflow enforces pre-test immutable patch upload + sha256 binding, artifa
     assert.equal(step.with["persist-credentials"], "false", `checkout "${step.name}" must set persist-credentials: false`);
   }
 
-  // Every third-party action uses: must be pinned to a 40-hex commit SHA.
-  const actionSteps = allSteps.filter((s) => s.uses !== "");
-  assert.ok(actionSteps.length >= 10, "expected action steps across all jobs");
-  for (const step of actionSteps) {
-    assert.match(
-      step.uses,
-      /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+@[0-9a-f]{40}$/,
-      `step "${step.name}" must pin action to a 40-hex commit SHA (got: ${step.uses})`,
-    );
-  }
-
   // discover never injects raw PAT values and uses copilot-autofix-pushed for behind_matrix.
   for (const step of discoverSteps) {
     for (const [k, v] of Object.entries(step.env)) {
@@ -406,6 +398,55 @@ test("workflow enforces pre-test immutable patch upload + sha256 binding, artifa
   assert.match(reconcileRun, /copilot-autofix-pushed/, "reconcile_behind must require copilot-autofix-pushed");
   assert.match(reconcileRun, /headRefOid/, "reconcile_behind must verify headRefOid");
   assert.match(reconcileRun, /update-branch.*expected_head_sha=/, "reconcile_behind must pass expected_head_sha to update-branch API");
+});
+
+test("both ci.yml and dependabot-autofix.yml pin every external action uses: to a 40-hex commit SHA with # vX.Y.Z comment", () => {
+  const pinnedWithSemverRe =
+    /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}\s+#\s+v\d+\.\d+\.\d+$/;
+  const workflows = [
+    { name: ".github/workflows/ci.yml", url: CI_WORKFLOW_URL, minUses: 2 },
+    { name: ".github/workflows/dependabot-autofix.yml", url: WORKFLOW_URL, minUses: 12 },
+  ];
+
+  for (const wf of workflows) {
+    const raw = fs.readFileSync(wf.url, "utf8");
+    const lines = raw.split(/\r?\n/);
+    const jobsSection = getSection(lines, "jobs", 0);
+    const jobNames = [];
+    for (let i = 1; i < jobsSection.length; i += 1) {
+      const m = jobsSection[i].match(/^ {2}([A-Za-z0-9_-]+):\s*$/);
+      if (m) jobNames.push(m[1]);
+    }
+    assert.ok(jobNames.length > 0, `${wf.name} must define at least one job`);
+
+    const usesValues = [];
+    for (const jobName of jobNames) {
+      const jobLines = getSection(jobsSection, jobName, 2);
+      for (const line of jobLines) {
+        const jobUsesMatch = line.match(/^ {4}uses:\s*(.+)$/);
+        if (jobUsesMatch) {
+          usesValues.push({ jobName, stepName: "(job-level)", rawUses: jobUsesMatch[1].trim() });
+        }
+      }
+      for (const step of parseSteps(jobLines)) {
+        if (step.rawUses !== "") {
+          usesValues.push({ jobName, stepName: step.name || "(unnamed)", rawUses: step.rawUses });
+        }
+      }
+    }
+
+    assert.ok(
+      usesValues.length >= wf.minUses,
+      `${wf.name} expected at least ${wf.minUses} action uses: entries (found ${usesValues.length})`,
+    );
+    for (const entry of usesValues) {
+      assert.match(
+        entry.rawUses,
+        pinnedWithSemverRe,
+        `${wf.name} job "${entry.jobName}" step "${entry.stepName}" must pin uses: to a 40-hex commit SHA with # vX.Y.Z comment (got: ${entry.rawUses})`,
+      );
+    }
+  }
 });
 
 test("filterDiscoverablePrs accepts only open non-draft same-repo dependabot[bot] PRs targeting main", () => {
