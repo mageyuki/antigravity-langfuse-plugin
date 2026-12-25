@@ -252,6 +252,76 @@ function extractActionRefs(ymlText) {
   return refs;
 }
 
+function extractSetupNodeWith(ymlText) {
+  if (typeof ymlText !== "string" || ymlText.trim() === "") return null;
+  const parseErrors = [];
+  const topMap = parseBlockMapping(ymlText.split(/\r?\n/), 0, "base ci.yml", parseErrors);
+  const jobsEntry = topMap.get("jobs");
+  if (!jobsEntry || jobsEntry.val !== "") return null;
+  const firstJobLine = jobsEntry.body.find((l) => l.trim() !== "" && !l.trimStart().startsWith("#"));
+  if (!firstJobLine) return null;
+  const jobIndent = firstJobLine.length - firstJobLine.trimStart().length;
+  const jobsMap = parseBlockMapping(jobsEntry.body, jobIndent, "base ci.yml jobs", parseErrors);
+  const testEntry = jobsMap.get("test");
+  if (!testEntry || testEntry.val !== "") return null;
+  const firstPropLine = testEntry.body.find((l) => l.trim() !== "" && !l.trimStart().startsWith("#"));
+  if (!firstPropLine) return null;
+  const propIndent = firstPropLine.length - firstPropLine.trimStart().length;
+  const testMap = parseBlockMapping(testEntry.body, propIndent, "base ci.yml test", parseErrors);
+  const stepsEntry = testMap.get("steps");
+  if (!stepsEntry || stepsEntry.val !== "") return null;
+  const firstStepLine = stepsEntry.body.find((l) => l.trim() !== "" && !l.trimStart().startsWith("#"));
+  if (!firstStepLine) return null;
+  const stepIndent = firstStepLine.length - firstStepLine.trimStart().length;
+  const stepMarker = `${" ".repeat(stepIndent)}- `;
+  const keyIndent = stepIndent + 2;
+
+  const rawSteps = [];
+  let current = null;
+  for (const line of stepsEntry.body) {
+    if (line.startsWith(stepMarker)) {
+      if (current) rawSteps.push(current);
+      current = [line];
+    } else if (current) {
+      current.push(line);
+    }
+  }
+  if (current) rawSteps.push(current);
+
+  for (const rawStep of rawSteps) {
+    const normalized = rawStep.map((line, idx) =>
+      idx === 0 ? `${" ".repeat(keyIndent)}${line.slice(keyIndent)}` : line,
+    );
+    const stepMap = parseBlockMapping(normalized, keyIndent, "base ci.yml step", parseErrors);
+    if (!stepMap.has("uses")) continue;
+    const usesVal = unquoteYamlScalar(stepMap.get("uses").rawTail);
+    if (!SETUP_NODE_ACTION_RE.test(usesVal)) continue;
+
+    const withValues = new Map();
+    if (stepMap.has("with")) {
+      const withEntry = stepMap.get("with");
+      const firstWithLine = withEntry.body.find((l) => l.trim() !== "" && !l.trimStart().startsWith("#"));
+      if (withEntry.val !== "" || !firstWithLine) return null;
+      const withIndent = firstWithLine.length - firstWithLine.trimStart().length;
+      const withMap = parseBlockMapping(withEntry.body, withIndent, "base ci.yml setup-node with", parseErrors);
+      for (const [k, entry] of withMap.entries()) {
+        withValues.set(k, unquoteYamlScalar(entry.rawTail));
+      }
+    }
+    return withValues;
+  }
+  return null;
+}
+
+function mapsEqual(a, b) {
+  if (!(a instanceof Map) || !(b instanceof Map)) return false;
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a.entries()) {
+    if (!b.has(k) || b.get(k) !== v) return false;
+  }
+  return true;
+}
+
 function normalizeOnSection(onEntry) {
   if (!onEntry) return null;
   const normalizedLines = [];
@@ -434,6 +504,7 @@ function validateCiWorkflowYml(ymlText, baseCiYml = null) {
             errors.push(`.github/workflows/ci.yml setup-node step #${idx + 1} has disallowed key: ${k}`);
           }
         }
+        const candWithValues = new Map();
         if (stepMap.has("with")) {
           const withEntry = stepMap.get("with");
           const firstWithLine = withEntry.body.find((l) => l.trim() !== "" && !l.trimStart().startsWith("#"));
@@ -442,12 +513,17 @@ function validateCiWorkflowYml(ymlText, baseCiYml = null) {
           } else {
             const withIndent = firstWithLine.length - firstWithLine.trimStart().length;
             const withMap = parseBlockMapping(withEntry.body, withIndent, `.github/workflows/ci.yml setup-node with`, errors);
-            for (const wk of withMap.keys()) {
+            for (const [wk, wentry] of withMap.entries()) {
               if (wk !== "node-version" && wk !== "cache") {
                 errors.push(`.github/workflows/ci.yml setup-node step #${idx + 1} with has disallowed key: ${wk}`);
               }
+              candWithValues.set(wk, unquoteYamlScalar(wentry.rawTail));
             }
           }
+        }
+        const baseSetupNodeWith = extractSetupNodeWith(baseCiYml);
+        if (baseSetupNodeWith === null || !mapsEqual(candWithValues, baseSetupNodeWith)) {
+          errors.push(".github/workflows/ci.yml setup-node with: configuration must match the base workflow verbatim.");
         }
       } else {
         errors.push(`.github/workflows/ci.yml step #${idx + 1} uses disallowed action: ${usesVal}`);
@@ -629,14 +705,25 @@ export function validateStagedPatch({
     try {
       const basePkg = JSON.parse(String(basePackageJson ?? ""));
       const candPkg = JSON.parse(String(candidatePackageJson ?? ""));
-      if (
-        typeof basePkg?.scripts?.test !== "string" ||
-        candPkg?.scripts?.test !== basePkg.scripts.test
-      ) {
-        errors.push("package.json scripts.test must remain identical to base PR commit.");
+      const baseScripts = basePkg?.scripts;
+      const candScripts = candPkg?.scripts;
+      const isPlainObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+      const scriptsMatch =
+        isPlainObj(baseScripts) &&
+        isPlainObj(candScripts) &&
+        typeof baseScripts.test === "string" &&
+        Object.keys(baseScripts).length === Object.keys(candScripts).length &&
+        Object.keys(baseScripts).every(
+          (k) =>
+            Object.prototype.hasOwnProperty.call(candScripts, k) &&
+            typeof baseScripts[k] === "string" &&
+            candScripts[k] === baseScripts[k],
+        );
+      if (!scriptsMatch) {
+        errors.push("package.json scripts object (including test/pretest/posttest) must remain identical to base PR commit.");
       }
     } catch {
-      errors.push("package.json could not be parsed or scripts.test could not be verified.");
+      errors.push("package.json could not be parsed or scripts could not be verified.");
     }
   }
 

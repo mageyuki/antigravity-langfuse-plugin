@@ -587,7 +587,10 @@ test("temp git repo round-trip: accepts valid code + untracked file fix and vali
 
   const ciActionBump = roundTripValidate(t, (repo) => {
     const ciPath = path.join(repo, ".github", "workflows", "ci.yml");
-    const updated = fs.readFileSync(ciPath, "utf8").replace("actions/checkout@v5", "actions/checkout@v6");
+    const updated = fs
+      .readFileSync(ciPath, "utf8")
+      .replace("actions/checkout@v5", "actions/checkout@v6")
+      .replace("actions/setup-node@v5", "actions/setup-node@v7");
     fs.writeFileSync(ciPath, updated);
   });
   assert.equal(ciActionBump.ok, true, `unexpected errors: ${ciActionBump.errors.join("; ")}`);
@@ -657,7 +660,27 @@ test("temp git repo round-trip: rejects new .github workflows, protected edits, 
     );
   });
   assert.equal(pkgTamper.ok, false);
-  assert.match(pkgTamper.errors.join("\n"), /scripts\.test/);
+  assert.match(pkgTamper.errors.join("\n"), /scripts/);
+
+  // Adding scripts.pretest while keeping scripts.test identical must be rejected.
+  const pretestTamper = roundTripValidate(t, (repo) => {
+    fs.writeFileSync(
+      path.join(repo, "package.json"),
+      JSON.stringify(
+        {
+          name: "fixture",
+          scripts: {
+            pretest: "echo pwn",
+            test: "node --test tests/*.test.mjs",
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+  });
+  assert.equal(pretestTamper.ok, false, "must reject adding scripts.pretest");
+  assert.match(pretestTamper.errors.join("\n"), /scripts/);
 });
 
 test("temp git repo round-trip: rejects every class of ci.yml structural tampering and action downgrade", (t) => {
@@ -701,6 +724,14 @@ test("temp git repo round-trip: rejects every class of ci.yml structural tamperi
     [
       "altered on: trigger block (removing pull_request / switching to workflow_dispatch)",
       ["name: CI", "on:", "  workflow_dispatch:", "permissions:", "  contents: read", "jobs:", "  test:", "    runs-on: ubuntu-latest", "    steps:", ...baseSteps].join("\n"),
+    ],
+    [
+      "altered setup-node node-version (22 -> 18)",
+      ["name: CI", "on:", "  push:", "    branches: [main]", "  pull_request:", "permissions:", "  contents: read", "jobs:", "  test:", "    runs-on: ubuntu-latest", "    steps:", "      - uses: actions/checkout@v5", "      - uses: actions/setup-node@v5", "        with:", "          node-version: 18", "      - run: npm test"].join("\n"),
+    ],
+    [
+      "added setup-node cache key",
+      ["name: CI", "on:", "  push:", "    branches: [main]", "  pull_request:", "permissions:", "  contents: read", "jobs:", "  test:", "    runs-on: ubuntu-latest", "    steps:", "      - uses: actions/checkout@v5", "      - uses: actions/setup-node@v5", "        with:", "          node-version: 22", "          cache: npm", "      - run: npm test"].join("\n"),
     ],
     [
       "step-level continue-on-error: true",
