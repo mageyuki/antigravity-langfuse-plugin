@@ -71,7 +71,7 @@ function parseSteps(jobLines) {
       if (key === "name") {
         parsed.name = val.replace(/^["']|["']$/g, "");
       } else if (key === "uses") {
-        parsed.uses = val;
+        parsed.uses = val.replace(/\s+#.*$/, "").trim();
       } else if (key === "with" || key === "env") {
         let j = i + 1;
         for (; j < normalized.length; j += 1) {
@@ -298,6 +298,17 @@ test("workflow enforces pre-test immutable patch upload + sha256 binding, artifa
   assert.ok(checkoutSteps.length >= 4, "expected trusted-tool and PR checkouts across jobs");
   for (const step of checkoutSteps) {
     assert.equal(step.with["persist-credentials"], "false", `checkout "${step.name}" must set persist-credentials: false`);
+  }
+
+  // Every third-party action uses: must be pinned to a 40-hex commit SHA.
+  const actionSteps = allSteps.filter((s) => s.uses !== "");
+  assert.ok(actionSteps.length >= 10, "expected action steps across all jobs");
+  for (const step of actionSteps) {
+    assert.match(
+      step.uses,
+      /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+@[0-9a-f]{40}$/,
+      `step "${step.name}" must pin action to a 40-hex commit SHA (got: ${step.uses})`,
+    );
   }
 
   // discover never injects raw PAT values and uses copilot-autofix-pushed for behind_matrix.
@@ -557,6 +568,7 @@ test("buildCopilotPrompt frames untrusted data, instructs Copilot not to run tes
 
   assert.match(prompt, /Dependabot PR #42/);
   assert.match(prompt, /UNTRUSTED DATA/);
+  assert.match(prompt, /Do NOT create, edit, rename, or delete any file under `tests\/`/);
   assert.match(prompt, /Do NOT run tests yourself/i);
   assert.match(prompt, /\.github\/workflows\/ci\.yml/);
   assert.match(prompt, /<untrusted_pr_diff>[\s\S]*diff-line-1[\s\S]*diff-line-300[\s\S]*<\/untrusted_pr_diff>/);
@@ -611,16 +623,32 @@ test("temp git repo round-trip: rejects new .github workflows, protected edits, 
   assert.equal(testDel.ok, false);
   assert.match(testDel.errors.join("\n"), /tests\//);
 
-  for (const skippedLine of [
-    "test.skip('ok', () => {});",
-    "test('ok', { skip: true }, () => {});",
+  // ANY edit under tests/ (even assertion weakening without skip) must be rejected.
+  for (const modifiedTest of [
+    "import assert from 'node:assert/strict';\nimport test from 'node:test';\ntest('ok', () => { assert.ok(true); });\n",
+    "import test from 'node:test';\ntest.skip('ok', () => {});\n",
+    "import test from 'node:test';\ntest('ok', { skip: true }, () => {});\n",
   ]) {
-    const testSkip = roundTripValidate(t, (repo) => {
-      fs.writeFileSync(path.join(repo, "tests", "basic.test.mjs"), `import test from 'node:test';\n${skippedLine}\n`);
+    const testMod = roundTripValidate(t, (repo) => {
+      fs.writeFileSync(path.join(repo, "tests", "basic.test.mjs"), modifiedTest);
     });
-    assert.equal(testSkip.ok, false, `must reject skipped test: ${skippedLine}`);
-    assert.match(testSkip.errors.join("\n"), /skip/i);
+    assert.equal(testMod.ok, false, `must reject any edit under tests/: ${modifiedTest}`);
+    assert.match(testMod.errors.join("\n"), /tests\//);
   }
+
+  // Quoted / control-character diff path rejected.
+  const quotedPath = validateStagedPatch({
+    rawDiffLines: [':000000 100644 0000000 bbbbbbb A\t".github/workflows/evil\\t.yml"'],
+  });
+  assert.equal(quotedPath.ok, false, "must reject Git C-quoted path");
+  assert.match(quotedPath.errors.join("\n"), /quoted|control/i);
+
+  // Gitlink / submodule mode 160000 rejected.
+  const gitlinkRes = validateStagedPatch({
+    rawDiffLines: [":000000 160000 0000000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa A\tvendor/submod"],
+  });
+  assert.equal(gitlinkRes.ok, false, "must reject gitlink mode 160000");
+  assert.match(gitlinkRes.errors.join("\n"), /160000|gitlink|mode/i);
 
   const pkgTamper = roundTripValidate(t, (repo) => {
     fs.writeFileSync(
@@ -664,7 +692,15 @@ test("temp git repo round-trip: rejects every class of ci.yml structural tamperi
     ],
     [
       "action major-version downgrade/revert (v5 -> v4)",
-      ["name: CI", "on: [push, pull_request]", "permissions:", "  contents: read", "jobs:", "  test:", "    runs-on: ubuntu-latest", "    steps:", "      - uses: actions/checkout@v4", "      - uses: actions/setup-node@v5", "        with:", "          node-version: 22", "      - run: npm test"].join("\n"),
+      ["name: CI", "on:", "  push:", "    branches: [main]", "  pull_request:", "permissions:", "  contents: read", "jobs:", "  test:", "    runs-on: ubuntu-latest", "    steps:", "      - uses: actions/checkout@v4", "      - uses: actions/setup-node@v5", "        with:", "          node-version: 22", "      - run: npm test"].join("\n"),
+    ],
+    [
+      "arbitrary 40-hex SHA replacing @v5 action ref",
+      ["name: CI", "on:", "  push:", "    branches: [main]", "  pull_request:", "permissions:", "  contents: read", "jobs:", "  test:", "    runs-on: ubuntu-latest", "    steps:", "      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567", "      - uses: actions/setup-node@v5", "        with:", "          node-version: 22", "      - run: npm test"].join("\n"),
+    ],
+    [
+      "altered on: trigger block (removing pull_request / switching to workflow_dispatch)",
+      ["name: CI", "on:", "  workflow_dispatch:", "permissions:", "  contents: read", "jobs:", "  test:", "    runs-on: ubuntu-latest", "    steps:", ...baseSteps].join("\n"),
     ],
     [
       "step-level continue-on-error: true",

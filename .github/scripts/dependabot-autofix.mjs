@@ -5,10 +5,13 @@ import { fileURLToPath } from "node:url";
 
 const FAILED_CONCLUSIONS = new Set(["failure", "timed_out"]);
 const ALLOWED_GITHUB_MODIFY_PATH = ".github/workflows/ci.yml";
+const ALLOWED_FILE_MODES = new Set(["000000", "100644", "100755"]);
 const RAW_DIFF_RE = /^:([0-7]{6})\s+([0-7]{6})\s+[0-9a-f]+\s+[0-9a-f]+\s+([A-Z][0-9]*)\t(.+)$/;
-const CHECKOUT_ACTION_RE = /^actions\/checkout@(?:v\d+|[0-9a-f]{40})$/;
-const SETUP_NODE_ACTION_RE = /^actions\/setup-node@(?:v\d+|[0-9a-f]{40})$/;
-const ACTION_MAJOR_RE = /^(actions\/(?:checkout|setup-node))@v(\d+)$/;
+const CHECKOUT_ACTION_RE = /^actions\/checkout@(?:v\d+(?:\.\d+\.\d+)?|[0-9a-f]{40})$/;
+const SETUP_NODE_ACTION_RE = /^actions\/setup-node@(?:v\d+(?:\.\d+\.\d+)?|[0-9a-f]{40})$/;
+const ACTION_REF_RE = /^(actions\/(?:checkout|setup-node))@([A-Za-z0-9._-]+)$/;
+const SEMVER_TAG_RE = /^v(\d+)(?:\.\d+\.\d+)?$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const TEST_SKIP_RE = /\btest\.skip\b|\bit\.skip\b|\bdescribe\.skip\b|\bskip\s*:\s*true\b/;
 
 export function filterDiscoverablePrs(prs) {
@@ -138,12 +141,12 @@ export function buildCopilotPrompt({
     "Diagnose why CI failed after the dependency update and make the minimal, behavior-preserving fix needed so `npm test` and CI pass with the updated dependency.",
     "",
     "STRICT RULES:",
-    "- Do NOT weaken, skip, or delete tests.",
+    "- Do NOT create, edit, rename, or delete any file under `tests/`. If fixing CI requires changing tests, make no edits and leave it for human review.",
     "- Do NOT revert or downgrade the dependency update itself.",
     "- Do NOT perform unrelated refactoring or modernization.",
-    "- Under `.github/`, ONLY minimal modifications to the existing `.github/workflows/ci.yml` (preserving `contents: read` permissions, the single `test` job, and the exact `npm test` step) are allowed; never add, delete, or edit any other file under `.github/`.",
+    "- Under `.github/`, ONLY minimal modifications to the existing `.github/workflows/ci.yml` (preserving `on:` triggers, `contents: read` permissions, the single `test` job, and the exact `npm test` step) are allowed; never add, delete, or edit any other file under `.github/`.",
     "- Do NOT modify `scripts.test` in `package.json`.",
-    "- Do NOT create symlinks.",
+    "- Do NOT create symlinks or submodules.",
     "- Do NOT commit, push, or call `gh` or network tools.",
     "- Write the minimal fix directly; do NOT run tests yourself (the workflow runs `npm test` in a separate credential-free verification step).",
     "",
@@ -233,17 +236,36 @@ function parseBlockMapping(lines, expectedIndent, contextLabel, errors) {
   return entries;
 }
 
-function extractActionMajors(ymlText) {
-  const majors = new Map();
-  if (typeof ymlText !== "string") return majors;
+function extractActionRefs(ymlText) {
+  const refs = new Map();
+  if (typeof ymlText !== "string") return refs;
   for (const line of ymlText.split(/\r?\n/)) {
     if (line.trimStart().startsWith("#")) continue;
-    const m = line.match(/\buses:\s*["']?(actions\/(?:checkout|setup-node))@v(\d+)["']?/);
-    if (m) {
-      majors.set(m[1], Number(m[2]));
+    const m = line.match(/\buses:\s*(.+)$/);
+    if (!m) continue;
+    const usesVal = unquoteYamlScalar(m[1]);
+    const refMatch = usesVal.match(ACTION_REF_RE);
+    if (refMatch) {
+      refs.set(refMatch[1], refMatch[2]);
     }
   }
-  return majors;
+  return refs;
+}
+
+function normalizeOnSection(onEntry) {
+  if (!onEntry) return null;
+  const normalizedLines = [];
+  if (onEntry.val !== "") {
+    normalizedLines.push(`on: ${onEntry.val}`);
+  } else {
+    normalizedLines.push("on:");
+  }
+  for (const line of onEntry.body) {
+    const trimmedRight = line.trimEnd();
+    if (trimmedRight.trim() === "" || trimmedRight.trimStart().startsWith("#")) continue;
+    normalizedLines.push(trimmedRight);
+  }
+  return normalizedLines.join("\n");
 }
 
 function validateCiWorkflowYml(ymlText, baseCiYml = null) {
@@ -251,8 +273,15 @@ function validateCiWorkflowYml(ymlText, baseCiYml = null) {
   if (typeof ymlText !== "string" || ymlText.trim() === "") {
     return [".github/workflows/ci.yml is missing or empty."];
   }
+  if (typeof baseCiYml !== "string" || baseCiYml.trim() === "") {
+    return ["Base .github/workflows/ci.yml is required to validate ci.yml modifications."];
+  }
 
   const lines = ymlText.split(/\r?\n/);
+  const baseLines = baseCiYml.split(/\r?\n/);
+  const baseErrors = [];
+  const baseTopMap = parseBlockMapping(baseLines, 0, "base .github/workflows/ci.yml", baseErrors);
+
   const nonCommentText = lines
     .filter((line) => line.trim() !== "" && !line.trimStart().startsWith("#"))
     .join("\n");
@@ -275,7 +304,15 @@ function validateCiWorkflowYml(ymlText, baseCiYml = null) {
       errors.push(`.github/workflows/ci.yml has disallowed top-level key: ${key}`);
     }
   }
-  if (!topMap.has("on")) errors.push(".github/workflows/ci.yml must declare on.");
+  if (!topMap.has("on")) {
+    errors.push(".github/workflows/ci.yml must declare on.");
+  } else {
+    const baseOnNorm = normalizeOnSection(baseTopMap.get("on"));
+    const candOnNorm = normalizeOnSection(topMap.get("on"));
+    if (baseOnNorm === null || candOnNorm !== baseOnNorm) {
+      errors.push(".github/workflows/ci.yml on: triggers must match the base workflow verbatim.");
+    }
+  }
   if (!topMap.has("permissions")) {
     errors.push(".github/workflows/ci.yml must declare top-level permissions: contents: read.");
   } else {
@@ -365,7 +402,7 @@ function validateCiWorkflowYml(ymlText, baseCiYml = null) {
   let checkoutCount = 0;
   let setupNodeCount = 0;
   let npmTestCount = 0;
-  const candActionMajors = new Map();
+  const candActionRefs = new Map();
 
   for (let idx = 0; idx < rawSteps.length; idx += 1) {
     const normalized = rawSteps[idx].map((line, lineIdx) =>
@@ -380,8 +417,8 @@ function validateCiWorkflowYml(ymlText, baseCiYml = null) {
 
     if (stepMap.has("uses")) {
       const usesVal = unquoteYamlScalar(stepMap.get("uses").rawTail);
-      const majorMatch = usesVal.match(ACTION_MAJOR_RE);
-      if (majorMatch) candActionMajors.set(majorMatch[1], Number(majorMatch[2]));
+      const refMatch = usesVal.match(ACTION_REF_RE);
+      if (refMatch) candActionRefs.set(refMatch[1], refMatch[2]);
 
       if (CHECKOUT_ACTION_RE.test(usesVal)) {
         checkoutCount += 1;
@@ -446,15 +483,30 @@ function validateCiWorkflowYml(ymlText, baseCiYml = null) {
     );
   }
 
-  // 5. Reject action major-version downgrade/revert relative to baseCiYml.
-  if (typeof baseCiYml === "string" && baseCiYml.trim() !== "") {
-    const baseMajors = extractActionMajors(baseCiYml);
-    for (const [action, baseMajor] of baseMajors.entries()) {
-      if (candActionMajors.has(action) && candActionMajors.get(action) < baseMajor) {
-        errors.push(
-          `Downgrading or reverting ${action} from v${baseMajor} to v${candActionMajors.get(action)} in .github/workflows/ci.yml is forbidden.`,
-        );
-      }
+  // 5. Enforce action ref continuity against baseCiYml (reject arbitrary SHA swaps and downgrades).
+  const baseRefs = extractActionRefs(baseCiYml);
+  for (const [action, candRef] of candActionRefs.entries()) {
+    const baseRef = baseRefs.get(action);
+    if (!baseRef) {
+      errors.push(`Action ${action} was not present in base .github/workflows/ci.yml.`);
+      continue;
+    }
+    if (candRef === baseRef) continue;
+
+    const baseSemver = baseRef.match(SEMVER_TAG_RE);
+    const candSemver = candRef.match(SEMVER_TAG_RE);
+    if (!baseSemver || !candSemver) {
+      errors.push(
+        `Replacing ${action}@${baseRef} with ${action}@${candRef} in .github/workflows/ci.yml is forbidden (only @v<major> upgrades or identical refs are allowed).`,
+      );
+      continue;
+    }
+    const baseMajor = Number(baseSemver[1]);
+    const candMajor = Number(candSemver[1]);
+    if (candMajor < baseMajor) {
+      errors.push(
+        `Downgrading or reverting ${action} from ${baseRef} to ${candRef} in .github/workflows/ci.yml is forbidden.`,
+      );
     }
   }
 
@@ -513,16 +565,49 @@ export function validateStagedPatch({
       continue;
     }
     const [, srcMode, dstMode, status, pathTail] = match;
-    const paths = pathTail.split("\t").map(normalizeGitPath);
+    const rawPaths = pathTail.split("\t");
+    const expectedPathCount = status.startsWith("R") || status.startsWith("C") ? 2 : 1;
+    if (rawPaths.length !== expectedPathCount) {
+      errors.push(`Unexpected tab/control character in git diff path entry: ${pathTail}`);
+      continue;
+    }
+
+    let invalidRawPath = false;
+    for (const rawPath of rawPaths) {
+      if (
+        rawPath.length === 0 ||
+        rawPath.startsWith('"') ||
+        rawPath.endsWith('"') ||
+        CONTROL_CHAR_RE.test(rawPath) ||
+        rawPath.startsWith("/") ||
+        rawPath.includes("\\") ||
+        rawPath.split("/").includes("..")
+      ) {
+        errors.push(`Quoted, absolute, traversal, or control-character path is forbidden: ${rawPath}`);
+        invalidRawPath = true;
+      }
+    }
+    if (invalidRawPath) continue;
+
+    const paths = rawPaths.map(normalizeGitPath);
     const [path1, path2] = paths;
 
     changedFiles.push(path2 ?? path1);
 
-    for (const p of paths) {
-      if (p.includes("\\") || p.split("/").includes("..")) {
-        errors.push(`Suspicious path is forbidden: ${p}`);
+    if (!ALLOWED_FILE_MODES.has(srcMode) || !ALLOWED_FILE_MODES.has(dstMode)) {
+      const target = path2 ?? path1;
+      if (srcMode === "120000" || dstMode === "120000") {
+        errors.push(`Symlink entry (mode 120000) is forbidden: ${target}`);
+      } else if (srcMode === "160000" || dstMode === "160000") {
+        errors.push(`Gitlink/submodule entry (mode 160000) is forbidden: ${target}`);
+      } else {
+        errors.push(`Disallowed git file mode (${srcMode} -> ${dstMode}) is forbidden: ${target}`);
       }
-      if (p.toLowerCase() === ".github" || p.toLowerCase().startsWith(".github/")) {
+    }
+
+    for (const p of paths) {
+      const lower = p.toLowerCase();
+      if (lower === ".github" || lower.startsWith(".github/")) {
         const isAllowedCiModify =
           status === "M" && paths.length === 1 && p === ALLOWED_GITHUB_MODIFY_PATH;
         if (!isAllowedCiModify) {
@@ -533,15 +618,10 @@ export function validateStagedPatch({
           touchesCiYml = true;
         }
       }
+      if (lower === "tests" || lower.startsWith("tests/")) {
+        errors.push(`Modifying, adding, renaming, or deleting any path under tests/ is forbidden under unattended auto-merge: ${status} ${p}`);
+      }
       if (p === "package.json") touchesPackageJson = true;
-    }
-
-    if (srcMode === "120000" || dstMode === "120000") {
-      errors.push(`Symlink entry (mode 120000) is forbidden: ${path2 ?? path1}`);
-    }
-
-    if ((status === "D" || status.startsWith("R")) && path1.startsWith("tests/")) {
-      errors.push(`Deleting or renaming test file under tests/ is forbidden: ${path1}`);
     }
   }
 

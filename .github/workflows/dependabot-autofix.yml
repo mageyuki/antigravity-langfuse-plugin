@@ -36,9 +36,10 @@
 #        artifact failures stay retryable), then applies `copilot-autofix`.
 #      - Applies `candidate.patch` strictly to the git index (`git apply --cached`) on
 #        the exact `matrix.pr.sha` checkout and validates all candidate-tree security
-#        invariants (strict `.github/` & `ci.yml` allowlist, no action downgrade/revert,
-#        no symlinks, no `tests/` deletion or test skipping, unchanged `scripts.test`)
-#        using `.github/scripts/dependabot-autofix.mjs` from trusted `github.sha`.
+#        invariants (strict `.github/` & `ci.yml` allowlist including verbatim `on:`
+#        triggers and action ref continuity, regular file modes only, zero `tests/`
+#        modifications, unchanged `scripts.test`) using `.github/scripts/dependabot-autofix.mjs`
+#        from trusted `github.sha`.
 #      - Commits the staged index only, verifies remote head via `git ls-remote`, pushes
 #        without force using an ephemeral `extraheader`, applies `copilot-autofix-pushed`,
 #        checks/enables auto-merge, and posts a truthful status comment on the PR.
@@ -102,7 +103,7 @@ jobs:
       has_publish_pat: ${{ steps.scan.outputs.has_publish_pat }}
     steps:
       - name: Checkout trusted autofix helper
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.sha }}
           path: trusted-tool
@@ -110,7 +111,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
 
@@ -272,7 +273,7 @@ jobs:
 
       - name: Checkout trusted autofix helper
         if: steps.preflight.outputs.should_run == 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.sha }}
           path: trusted-tool
@@ -281,7 +282,7 @@ jobs:
 
       - name: Checkout exact PR commit
         if: steps.preflight.outputs.should_run == 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ matrix.pr.sha }}
           path: pr-repo
@@ -290,7 +291,7 @@ jobs:
 
       - name: Setup Node.js
         if: steps.preflight.outputs.should_run == 'true'
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
 
@@ -416,7 +417,7 @@ jobs:
 
       - name: Upload immutable candidate patch
         if: steps.preflight.outputs.should_run == 'true' && steps.capture.outputs.has_changes == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: autofix-patch-pr-${{ matrix.pr.number }}
           path: ${{ runner.temp }}/autofix-patch/candidate.patch
@@ -515,7 +516,7 @@ jobs:
 
       - name: Upload result metadata artifact
         if: steps.preflight.outputs.should_run == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: autofix-result-pr-${{ matrix.pr.number }}
           path: ${{ runner.temp }}/autofix-result/result.json
@@ -538,20 +539,20 @@ jobs:
     steps:
       - name: Download result metadata artifact
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: autofix-result-pr-${{ matrix.pr.number }}
           path: ${{ runner.temp }}/autofix-result
 
       - name: Download immutable candidate patch artifact
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: autofix-patch-pr-${{ matrix.pr.number }}
           path: ${{ runner.temp }}/autofix-patch
 
       - name: Checkout trusted autofix helper
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.sha }}
           path: trusted-tool
@@ -559,7 +560,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
 
@@ -679,7 +680,7 @@ jobs:
 
       - name: Checkout exact PR commit for validated publish
         if: steps.gate.outputs.proceed_publish == 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ matrix.pr.sha }}
           path: pr-repo
