@@ -1,0 +1,837 @@
+# Dependabot Auto-Merge & Copilot CLI Autofix
+#
+# Purpose & 4-Job Architecture (`discover` -> `fix` -> `publish`, plus `reconcile_behind`):
+#   1. Runs on a 6-hour schedule and via manual `workflow_dispatch` (`retry`, `dry_run`),
+#      strictly restricted to the default branch (`github.ref == 'refs/heads/main'`).
+#   2. `discover` (GITHUB_TOKEN only; zero PAT values):
+#      - Lists open PRs and strictly filters to non-draft, same-repository PRs targeting
+#        `main` opened by `dependabot[bot]` (`Bot`), double-checked via GraphQL
+#        `isCrossRepository`, `isDraft`, and `baseRefName`.
+#      - Enables squash auto-merge (`gh pr merge --auto --squash`) on all matching PRs
+#        (including `major` updates) when `autoMergeRequest` is unset.
+#      - Correlates the required `ci.yml` (`CI`) workflow run with its `test` check run
+#        on `head.sha`; skips while in progress; queues up to 5 PRs per run ONLY when
+#        both concluded `failure` or `timed_out` and (`retry: true` or `copilot-autofix`
+#        label absent).
+#      - Also identifies up to 5 already-pushed repaired PRs (`copilot-autofix-pushed`
+#        label present, CI `test` not failed/in-progress, `mergeStateStatus == "BEHIND"`)
+#        for branch update under `strict: true` without touching unmodified Dependabot PRs.
+#   3. `fix` (isolated; NO repository write token):
+#      - Checks out the exact discovered PR commit (`matrix.pr.sha`, `persist-credentials: false`).
+#      - Collects sanitized failure context (truncated PR diff + `ci.yml` failed logs;
+#        no PR body or release notes) using read-only `GITHUB_TOKEN`.
+#      - Runs pinned `@github/copilot@1.0.129` (`copilot -p`) with ONLY `COPILOT_CLI_TOKEN`
+#        (zero repo permissions), denying `npm*`, `node*`, `git push/commit`, `gh`, `curl`,
+#        `wget`, `env`, and `printenv`.
+#      - Captures `candidate.patch`, computes its SHA-256 digest, and uploads it as an
+#        immutable artifact (`overwrite: false`) BEFORE testing.
+#      - Clones clean `$PR_SHA` into an isolated directory, applies `candidate.patch`,
+#        and runs deterministic `npm test` in a separate step with ZERO tokens in `env:`.
+#      - Uploads `result.json` (bound to the pre-test `patchSha256`) as a separate artifact.
+#   4. `publish` (ONLY autofix job with `DEPENDABOT_PUBLISH_PAT`; NEVER runs `npm test` or PR code):
+#      - Downloads both artifacts, performs TOCTOU re-verification (`OPEN`, non-draft,
+#        same-repo, Dependabot bot author, `baseRefName == "main"`, `headRefOid == matrix.pr.sha`,
+#        retry/label guard), verifies `result.json` AND `candidate.patch` SHA-256 digest
+#        BEFORE consuming the `copilot-autofix` attempt label (so infrastructure or
+#        artifact failures stay retryable), then applies `copilot-autofix`.
+#      - Applies `candidate.patch` strictly to the git index (`git apply --cached`) on
+#        the exact `matrix.pr.sha` checkout and validates all candidate-tree security
+#        invariants (strict `.github/` & `ci.yml` allowlist, no action downgrade/revert,
+#        no symlinks, no `tests/` deletion or test skipping, unchanged `scripts.test`)
+#        using `.github/scripts/dependabot-autofix.mjs` from trusted `github.sha`.
+#      - Commits the staged index only, verifies remote head via `git ls-remote`, pushes
+#        without force using an ephemeral `extraheader`, applies `copilot-autofix-pushed`,
+#        checks/enables auto-merge, and posts a truthful status comment on the PR.
+#   5. `reconcile_behind` (`DEPENDABOT_PUBLISH_PAT`, `main`-only, no PR code checkout):
+#      - TOCTOU-verifies each behind PR with `copilot-autofix-pushed` and `headRefOid == sha`,
+#        then calls `PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch` with
+#        `expected_head_sha` so repaired PRs do not stay stuck behind `main`.
+#
+# Required Repository Secrets (2 least-privilege Fine-grained PATs):
+#   1. `COPILOT_CLI_TOKEN`:
+#      - Account permissions: `Copilot Requests: Read` ONLY (zero repository permissions).
+#   2. `DEPENDABOT_PUBLISH_PAT`:
+#      - Repository access: scoped ONLY to `mageyuki/antigravity-langfuse-plugin`.
+#      - Repository permissions:
+#        - `Contents: Read and write`
+#        - `Pull requests: Read and write`
+#        - `Issues: Read and write`
+#        - `Workflows: Read and write`
+#      - (No `Checks` or `Actions` permissions needed on this PAT; `discover` and `fix`
+#        read checks/logs via `GITHUB_TOKEN`.)
+
+name: Dependabot Auto-Merge & Copilot Autofix
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      retry:
+        description: "Re-attempt Copilot autofix even if the copilot-autofix label is already set"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Log planned actions without enabling auto-merge, running Copilot, or pushing"
+        type: boolean
+        default: false
+
+concurrency:
+  group: dependabot-autofix
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      actions: read
+    outputs:
+      matrix: ${{ steps.scan.outputs.matrix }}
+      count: ${{ steps.scan.outputs.count }}
+      behind_matrix: ${{ steps.scan.outputs.behind_matrix }}
+      behind_count: ${{ steps.scan.outputs.behind_count }}
+      has_copilot_token: ${{ steps.scan.outputs.has_copilot_token }}
+      has_publish_pat: ${{ steps.scan.outputs.has_publish_pat }}
+    steps:
+      - name: Checkout trusted autofix helper
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: trusted-tool
+          sparse-checkout: .github/scripts/dependabot-autofix.mjs
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Discover Dependabot PRs and enable auto-merge
+        id: scan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HAS_COPILOT_TOKEN: ${{ secrets.COPILOT_CLI_TOKEN != '' }}
+          HAS_PUBLISH_PAT: ${{ secrets.DEPENDABOT_PUBLISH_PAT != '' }}
+          REPO: ${{ github.repository }}
+          RETRY: ${{ inputs.retry == true }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          set -euo pipefail
+
+          printf 'has_copilot_token=%s\n' "$HAS_COPILOT_TOKEN" >> "$GITHUB_OUTPUT"
+          printf 'has_publish_pat=%s\n' "$HAS_PUBLISH_PAT" >> "$GITHUB_OUTPUT"
+
+          prs_json="$(gh api --paginate "repos/${REPO}/pulls?state=open&per_page=100" | jq -s 'add // []')"
+          filtered_prs="$(printf '%s' "$prs_json" | node trusted-tool/.github/scripts/dependabot-autofix.mjs filter-prs)"
+
+          candidates='[]'
+          behind_candidates='[]'
+          max_candidates=5
+
+          while IFS= read -r encoded_pr; do
+            [ -z "$encoded_pr" ] && continue
+            pr_json="$(printf '%s' "$encoded_pr" | base64 -d)"
+
+            num="$(printf '%s' "$pr_json" | jq -r '.number')"
+            branch="$(printf '%s' "$pr_json" | jq -r '.head.ref')"
+            sha="$(printf '%s' "$pr_json" | jq -r '.head.sha')"
+            base="$(printf '%s' "$pr_json" | jq -r '.base.ref')"
+            title="$(printf '%s' "$pr_json" | jq -r '.title')"
+            rest_auto_merge="$(printf '%s' "$pr_json" | jq -r '.auto_merge != null')"
+
+            # Double-check GraphQL fields: strictly open, non-draft, same-repo PRs targeting main.
+            pr_view="$(gh pr view "$num" -R "$REPO" --json state,isCrossRepository,autoMergeRequest,isDraft,labels,baseRefName,mergeStateStatus)"
+            pr_state="$(printf '%s' "$pr_view" | jq -r '.state')"
+            is_cross_repo="$(printf '%s' "$pr_view" | jq -r '.isCrossRepository')"
+            is_draft="$(printf '%s' "$pr_view" | jq -r '.isDraft')"
+            base_ref_name="$(printf '%s' "$pr_view" | jq -r '.baseRefName')"
+            merge_state="$(printf '%s' "$pr_view" | jq -r '.mergeStateStatus // ""')"
+            if [ "$pr_state" != "OPEN" ] || [ "$is_cross_repo" != "false" ] || [ "$is_draft" != "false" ] || [ "$base_ref_name" != "main" ]; then
+              echo "Skipping PR #${num}: state=${pr_state}, isCrossRepository=${is_cross_repo}, isDraft=${is_draft}, base=${base_ref_name}"
+              continue
+            fi
+
+            has_auto_merge="$(printf '%s' "$pr_view" | jq -r '.autoMergeRequest != null')"
+            has_label="$(printf '%s' "$pr_view" | jq -r '[.labels[]?.name] | index("copilot-autofix") != null')"
+            has_pushed_label="$(printf '%s' "$pr_view" | jq -r '[.labels[]?.name] | index("copilot-autofix-pushed") != null')"
+
+            if [ "$has_auto_merge" != "true" ] && [ "$rest_auto_merge" != "true" ]; then
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "[dry-run] Would enable auto-merge (--auto --squash) on PR #${num}"
+              else
+                echo "Enabling squash auto-merge on Dependabot PR #${num}"
+                if ! gh pr merge "$num" -R "$REPO" --auto --squash; then
+                  echo "::warning::Failed to enable auto-merge on PR #${num}; continuing discovery."
+                fi
+              fi
+            fi
+
+            gh api --paginate "repos/${REPO}/commits/${sha}/check-runs?per_page=100" \
+              | jq -s '[.[].check_runs[]?]' > "$RUNNER_TEMP/checks.json"
+            gh run list -R "$REPO" --workflow ci.yml --commit "$sha" \
+              --json databaseId,status,conclusion > "$RUNNER_TEMP/runs.json"
+
+            eval_json="$(node trusted-tool/.github/scripts/dependabot-autofix.mjs evaluate-pr \
+              --checks-file "$RUNNER_TEMP/checks.json" \
+              --runs-file "$RUNNER_TEMP/runs.json" \
+              --has-label "$has_label" \
+              --retry "$RETRY")"
+
+            eligible="$(printf '%s' "$eval_json" | jq -r '.eligible')"
+            reason="$(printf '%s' "$eval_json" | jq -r '.reason')"
+            failed_checks="$(printf '%s' "$eval_json" | jq -r '.failedChecks | join(", ")')"
+
+            if [ "$eligible" != "true" ]; then
+              # Only reconcile BEHIND PRs where autofix actually pushed a commit
+              # (copilot-autofix-pushed); leave unmodified PRs to Dependabot auto-rebase.
+              if [ "$has_pushed_label" = "true" ] && [ "$merge_state" = "BEHIND" ] && [ "$reason" = "not_failed" ]; then
+                behind_len="$(printf '%s' "$behind_candidates" | jq 'length')"
+                if [ "$behind_len" -lt "$max_candidates" ]; then
+                  behind_candidates="$(printf '%s' "$behind_candidates" | jq -c \
+                    --argjson number "$num" \
+                    --arg branch "$branch" \
+                    --arg sha "$sha" \
+                    '. + [{number: $number, branch: $branch, sha: $sha}]')"
+                fi
+              fi
+              echo "PR #${num}: not queued for autofix (reason=${reason}, mergeState=${merge_state})."
+              continue
+            fi
+
+            current_count="$(printf '%s' "$candidates" | jq 'length')"
+            if [ "$current_count" -ge "$max_candidates" ]; then
+              echo "Reached per-run cap (${max_candidates}); deferring autofix for PR #${num} to the next run."
+              continue
+            fi
+
+            candidates="$(printf '%s' "$candidates" | jq -c \
+              --argjson number "$num" \
+              --arg branch "$branch" \
+              --arg sha "$sha" \
+              --arg base "$base" \
+              --arg title "$title" \
+              --arg failed "$failed_checks" \
+              '. + [{number: $number, branch: $branch, sha: $sha, base: $base, title: $title, failed: $failed}]')"
+          done < <(printf '%s' "$filtered_prs" | jq -r '.[] | @base64')
+
+          count="$(printf '%s' "$candidates" | jq 'length')"
+          behind_count="$(printf '%s' "$behind_candidates" | jq 'length')"
+          echo "Discovered ${count} failed Dependabot PR(s) eligible for autofix and ${behind_count} pushed BEHIND PR(s)."
+          printf 'matrix=%s\n' "$candidates" >> "$GITHUB_OUTPUT"
+          printf 'count=%s\n' "$count" >> "$GITHUB_OUTPUT"
+          printf 'behind_matrix=%s\n' "$behind_candidates" >> "$GITHUB_OUTPUT"
+          printf 'behind_count=%s\n' "$behind_count" >> "$GITHUB_OUTPUT"
+
+  fix:
+    needs: discover
+    if: needs.discover.outputs.count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        pr: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Preflight dry-run and secret check
+        id: preflight
+        env:
+          DRY_RUN: ${{ inputs.dry_run == true }}
+          HAS_COPILOT_TOKEN: ${{ needs.discover.outputs.has_copilot_token }}
+          HAS_PUBLISH_PAT: ${{ needs.discover.outputs.has_publish_pat }}
+          PR_NUMBER: ${{ matrix.pr.number }}
+          PR_BRANCH: ${{ matrix.pr.branch }}
+          FAILED_CHECKS: ${{ matrix.pr.failed }}
+        run: |
+          set -euo pipefail
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "::notice::[dry-run] Skipping Copilot autofix for PR #${PR_NUMBER} (branch: ${PR_BRANCH}, failed checks: ${FAILED_CHECKS})."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$HAS_COPILOT_TOKEN" != "true" ] || [ "$HAS_PUBLISH_PAT" != "true" ]; then
+            echo "::notice::Required secrets missing (COPILOT_CLI_TOKEN=${HAS_COPILOT_TOKEN}, DEPENDABOT_PUBLISH_PAT=${HAS_PUBLISH_PAT}); skipping Copilot autofix for PR #${PR_NUMBER}."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "should_run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout trusted autofix helper
+        if: steps.preflight.outputs.should_run == 'true'
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: trusted-tool
+          sparse-checkout: .github/scripts/dependabot-autofix.mjs
+          persist-credentials: false
+
+      - name: Checkout exact PR commit
+        if: steps.preflight.outputs.should_run == 'true'
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.pr.sha }}
+          path: pr-repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        if: steps.preflight.outputs.should_run == 'true'
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Collect sanitized failure context
+        if: steps.preflight.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_SHA: ${{ matrix.pr.sha }}
+          BASE_BRANCH: ${{ matrix.pr.base }}
+        run: |
+          set -euo pipefail
+
+          auth_header="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -C pr-repo -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
+            fetch --no-tags origin "refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
+          unset auth_header
+
+          git -C pr-repo diff "origin/${BASE_BRANCH}...HEAD" > "$RUNNER_TEMP/pr.diff.full"
+          head -n 300 "$RUNNER_TEMP/pr.diff.full" > "$RUNNER_TEMP/pr.diff"
+          rm -f "$RUNNER_TEMP/pr.diff.full"
+
+          run_ids="$(gh run list -R "$REPO" --workflow ci.yml --commit "$PR_SHA" --json databaseId,status,conclusion \
+            | jq -r '.[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .databaseId')"
+
+          : > "$RUNNER_TEMP/ci-failure.log.full"
+          for run_id in $run_ids; do
+            {
+              echo "=== Failed CI Workflow Run ${run_id} ==="
+              gh run view "$run_id" -R "$REPO" --log-failed 2>&1 || true
+            } >> "$RUNNER_TEMP/ci-failure.log.full"
+          done
+
+          if [ -s "$RUNNER_TEMP/ci-failure.log.full" ]; then
+            tail -n 200 "$RUNNER_TEMP/ci-failure.log.full" > "$RUNNER_TEMP/ci-failure.log"
+          else
+            echo "(No failed CI workflow run logs available; inspect diff and repository source directly.)" > "$RUNNER_TEMP/ci-failure.log"
+          fi
+          rm -f "$RUNNER_TEMP/ci-failure.log.full"
+
+      - name: Build Copilot prompt
+        if: steps.preflight.outputs.should_run == 'true'
+        env:
+          PR_NUMBER: ${{ matrix.pr.number }}
+          PR_BRANCH: ${{ matrix.pr.branch }}
+          BASE_BRANCH: ${{ matrix.pr.base }}
+          FAILED_CHECKS: ${{ matrix.pr.failed }}
+        run: |
+          set -euo pipefail
+          node trusted-tool/.github/scripts/dependabot-autofix.mjs build-prompt \
+            --pr-number "$PR_NUMBER" \
+            --pr-branch "$PR_BRANCH" \
+            --base-branch "$BASE_BRANCH" \
+            --failed-checks "$FAILED_CHECKS" \
+            --diff-file "$RUNNER_TEMP/pr.diff" \
+            --log-file "$RUNNER_TEMP/ci-failure.log" \
+            --out-file "$RUNNER_TEMP/prompt.md"
+
+      - name: Install Copilot CLI
+        if: steps.preflight.outputs.should_run == 'true'
+        run: npm install -g @github/copilot@1.0.129
+
+      - name: Run Copilot CLI to diagnose and fix
+        id: copilot
+        if: steps.preflight.outputs.should_run == 'true'
+        working-directory: pr-repo
+        env:
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_CLI_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +e
+          copilot \
+            -p "$(cat "$RUNNER_TEMP/prompt.md")" \
+            --autopilot \
+            --max-autopilot-continues=20 \
+            --no-ask-user \
+            --allow-tool='write' \
+            --allow-tool='shell(git status*)' \
+            --allow-tool='shell(git diff*)' \
+            --allow-tool='shell(git log*)' \
+            --allow-tool='shell(git show*)' \
+            --deny-tool='shell(npm*)' \
+            --deny-tool='shell(node*)' \
+            --deny-tool='shell(git push*)' \
+            --deny-tool='shell(git commit*)' \
+            --deny-tool='shell(gh*)' \
+            --deny-tool='shell(curl*)' \
+            --deny-tool='shell(wget*)' \
+            --deny-tool='shell(env*)' \
+            --deny-tool='shell(printenv*)'
+          copilot_exit=$?
+          set -e
+          printf 'exit_code=%s\n' "$copilot_exit" >> "$GITHUB_OUTPUT"
+
+      - name: Capture immutable candidate patch
+        id: capture
+        if: steps.preflight.outputs.should_run == 'true'
+        env:
+          PR_SHA: ${{ matrix.pr.sha }}
+        run: |
+          set -euo pipefail
+
+          patch_dir="$RUNNER_TEMP/autofix-patch"
+          rm -rf "$patch_dir"
+          mkdir -p "$patch_dir"
+          printf '%s\n' "$PR_SHA" > "$RUNNER_TEMP/pr.sha"
+
+          tmp_index="$RUNNER_TEMP/candidate.index"
+          cp pr-repo/.git/index "$tmp_index"
+          GIT_INDEX_FILE="$tmp_index" git -C pr-repo add -A
+          GIT_INDEX_FILE="$tmp_index" git -C pr-repo diff --cached --binary "$PR_SHA" > "$patch_dir/candidate.patch"
+          rm -f "$tmp_index"
+
+          if [ -s "$patch_dir/candidate.patch" ]; then
+            patch_sha256="$(sha256sum "$patch_dir/candidate.patch" | awk '{print $1}')"
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+            printf 'patch_sha256=%s\n' "$patch_sha256" >> "$GITHUB_OUTPUT"
+          else
+            rm -f "$patch_dir/candidate.patch"
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "patch_sha256=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload immutable candidate patch
+        if: steps.preflight.outputs.should_run == 'true' && steps.capture.outputs.has_changes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: autofix-patch-pr-${{ matrix.pr.number }}
+          path: ${{ runner.temp }}/autofix-patch/candidate.patch
+          overwrite: false
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Run deterministic npm test with zero tokens on isolated patch copy
+        id: verify_test
+        if: steps.preflight.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+
+          patch_file="$RUNNER_TEMP/autofix-patch/candidate.patch"
+          if [ ! -s "$patch_file" ]; then
+            echo "test_passed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          pr_sha="$(cat "$RUNNER_TEMP/pr.sha")"
+          test_repo="$RUNNER_TEMP/test-repo"
+          rm -rf "$test_repo"
+          git clone --no-hardlinks pr-repo "$test_repo"
+          git -C "$test_repo" checkout --detach "$pr_sha"
+
+          if ! git -C "$test_repo" apply --index "$patch_file"; then
+            rm -rf "$test_repo"
+            echo "test_passed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          set +e
+          (cd "$test_repo" && npm test)
+          test_exit=$?
+          set -e
+          rm -rf "$test_repo"
+
+          if [ "$test_exit" -eq 0 ]; then
+            echo "test_passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "test_passed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write result metadata
+        if: steps.preflight.outputs.should_run == 'true'
+        env:
+          PR_NUMBER: ${{ matrix.pr.number }}
+          PR_BRANCH: ${{ matrix.pr.branch }}
+          PR_SHA: ${{ matrix.pr.sha }}
+          BASE_BRANCH: ${{ matrix.pr.base }}
+          COPILOT_EXIT_CODE: ${{ steps.copilot.outputs.exit_code }}
+          HAS_CHANGES: ${{ steps.capture.outputs.has_changes }}
+          PATCH_SHA256: ${{ steps.capture.outputs.patch_sha256 }}
+          TEST_PASSED: ${{ steps.verify_test.outputs.test_passed }}
+        run: |
+          set -euo pipefail
+
+          result_dir="$RUNNER_TEMP/autofix-result"
+          rm -rf "$result_dir"
+          mkdir -p "$result_dir"
+
+          status="no_changes"
+          bound_sha256=""
+          if [ "$HAS_CHANGES" != "true" ]; then
+            if [ "$COPILOT_EXIT_CODE" != "0" ]; then
+              status="copilot_error"
+            else
+              status="no_changes"
+            fi
+          elif [ "$TEST_PASSED" != "true" ]; then
+            status="test_failed"
+          elif [ -n "$PATCH_SHA256" ]; then
+            status="ready"
+            bound_sha256="$PATCH_SHA256"
+          else
+            status="no_changes"
+          fi
+
+          jq -n \
+            --arg status "$status" \
+            --arg patchSha256 "$bound_sha256" \
+            --argjson copilotExitCode "${COPILOT_EXIT_CODE:-0}" \
+            --argjson prNumber "$PR_NUMBER" \
+            --arg prSha "$PR_SHA" \
+            --arg prBranch "$PR_BRANCH" \
+            --arg baseBranch "$BASE_BRANCH" \
+            '{
+              status: $status,
+              patchSha256: $patchSha256,
+              copilotExitCode: $copilotExitCode,
+              prNumber: $prNumber,
+              prSha: $prSha,
+              prBranch: $prBranch,
+              baseBranch: $baseBranch
+            }' > "$result_dir/result.json"
+
+      - name: Upload result metadata artifact
+        if: steps.preflight.outputs.should_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: autofix-result-pr-${{ matrix.pr.number }}
+          path: ${{ runner.temp }}/autofix-result/result.json
+          overwrite: false
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [discover, fix]
+    if: "!cancelled() && github.ref == 'refs/heads/main' && needs.discover.result == 'success' && needs.discover.outputs.count != '0' && inputs.dry_run != true && needs.discover.outputs.has_copilot_token == 'true' && needs.discover.outputs.has_publish_pat == 'true'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        pr: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    permissions:
+      contents: read
+    steps:
+      - name: Download result metadata artifact
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: autofix-result-pr-${{ matrix.pr.number }}
+          path: ${{ runner.temp }}/autofix-result
+
+      - name: Download immutable candidate patch artifact
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: autofix-patch-pr-${{ matrix.pr.number }}
+          path: ${{ runner.temp }}/autofix-patch
+
+      - name: Checkout trusted autofix helper
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: trusted-tool
+          sparse-checkout: .github/scripts/dependabot-autofix.mjs
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: TOCTOU re-verification, artifact and digest check, and attempt labeling
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.DEPENDABOT_PUBLISH_PAT }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ matrix.pr.number }}
+          PR_SHA: ${{ matrix.pr.sha }}
+          RETRY: ${{ inputs.retry == true }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          pr_view="$(gh pr view "$PR_NUMBER" -R "$REPO" --json state,isDraft,isCrossRepository,author,headRefOid,labels,autoMergeRequest,baseRefName)"
+          pr_state="$(printf '%s' "$pr_view" | jq -r '.state')"
+          is_draft="$(printf '%s' "$pr_view" | jq -r '.isDraft')"
+          is_cross_repo="$(printf '%s' "$pr_view" | jq -r '.isCrossRepository')"
+          base_ref_name="$(printf '%s' "$pr_view" | jq -r '.baseRefName')"
+          author_is_bot="$(printf '%s' "$pr_view" | jq -r '.author.is_bot // false')"
+          author_login="$(printf '%s' "$pr_view" | jq -r '.author.login // ""')"
+          head_oid="$(printf '%s' "$pr_view" | jq -r '.headRefOid')"
+          has_label="$(printf '%s' "$pr_view" | jq -r '[.labels[]?.name] | index("copilot-autofix") != null')"
+          has_auto_merge="$(printf '%s' "$pr_view" | jq -r '.autoMergeRequest != null')"
+
+          is_dependabot="false"
+          if [ "$author_is_bot" = "true" ]; then
+            case "$author_login" in
+              "app/dependabot"|"dependabot[bot]"|"dependabot") is_dependabot="true" ;;
+            esac
+          fi
+
+          if [ "$pr_state" != "OPEN" ] \
+            || [ "$is_draft" != "false" ] \
+            || [ "$is_cross_repo" != "false" ] \
+            || [ "$base_ref_name" != "main" ] \
+            || [ "$is_dependabot" != "true" ] \
+            || [ "$head_oid" != "$PR_SHA" ]; then
+            echo "::notice::TOCTOU re-check aborted publish for PR #${PR_NUMBER} (state=${pr_state}, draft=${is_draft}, crossRepo=${is_cross_repo}, base=${base_ref_name}, dependabot=${is_dependabot}, head=${head_oid}, expected=${PR_SHA})."
+            echo "proceed_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$has_label" = "true" ] && [ "$RETRY" != "true" ]; then
+            echo "::notice::TOCTOU re-check aborted publish for PR #${PR_NUMBER}: copilot-autofix label already present and retry is false."
+            echo "proceed_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Verify result.json AND (when ready) candidate.patch SHA-256 digest BEFORE
+          # consuming the copilot-autofix label so infrastructure/artifact failures stay retryable.
+          result_file="$RUNNER_TEMP/autofix-result/result.json"
+          patch_file="$RUNNER_TEMP/autofix-patch/candidate.patch"
+          if [ ! -f "$result_file" ]; then
+            echo "::warning::Autofix result artifact missing for PR #${PR_NUMBER} (likely infrastructure failure); leaving copilot-autofix label unset for retry."
+            echo "proceed_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          status="$(jq -r '.status // "unknown"' "$result_file")"
+          expected_sha256="$(jq -r '.patchSha256 // ""' "$result_file")"
+          copilot_exit="$(jq -r '.copilotExitCode // "unknown"' "$result_file")"
+          art_pr="$(jq -r '.prNumber // ""' "$result_file")"
+          art_sha="$(jq -r '.prSha // ""' "$result_file")"
+
+          valid_status="false"
+          case "$status" in
+            ready|no_changes|test_failed|copilot_error) valid_status="true" ;;
+          esac
+
+          if [ "$art_pr" != "$PR_NUMBER" ] || [ "$art_sha" != "$PR_SHA" ] || [ "$valid_status" != "true" ]; then
+            echo "::warning::Invalid autofix result artifact for PR #${PR_NUMBER} (art_pr=${art_pr}, art_sha=${art_sha}, status=${status}); leaving copilot-autofix label unset."
+            echo "proceed_publish=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          if [ "$status" = "ready" ]; then
+            if [ ! -s "$patch_file" ] || ! printf '%s' "$expected_sha256" | grep -Eq '^[0-9a-f]{64}$'; then
+              echo "::warning::Ready autofix patch artifact missing or invalid digest for PR #${PR_NUMBER}; leaving copilot-autofix label unset for retry."
+              echo "proceed_publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            actual_sha256="$(sha256sum "$patch_file" | awk '{print $1}')"
+            if [ "$actual_sha256" != "$expected_sha256" ]; then
+              echo "::warning::Candidate patch SHA-256 mismatch for PR #${PR_NUMBER} (expected=${expected_sha256}, actual=${actual_sha256}); leaving copilot-autofix label unset for retry."
+              echo "proceed_publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          gh label create "copilot-autofix" -R "$REPO" \
+            --color "5319e7" \
+            --description "Copilot autofix attempted for this PR" \
+            --force
+          gh pr edit "$PR_NUMBER" -R "$REPO" --add-label "copilot-autofix"
+
+          if [ "$status" != "ready" ]; then
+            case "$status" in
+              test_failed)
+                comment_body="$(printf 'Copilot autofix attempted a change (Copilot exit code: %s), but deterministic `npm test` failed on the isolated patch copy. No changes were pushed; human attention is needed. ([Workflow run](%s))\n' "$copilot_exit" "$RUN_URL")"
+                ;;
+              copilot_error)
+                comment_body="$(printf 'Copilot autofix exited with status %s and produced no repository changes; human attention is needed. ([Workflow run](%s))\n' "$copilot_exit" "$RUN_URL")"
+                ;;
+              *)
+                comment_body="$(printf 'Copilot autofix produced no valid changes (status: %s); human attention is needed. ([Workflow run](%s))\n' "$status" "$RUN_URL")"
+                ;;
+            esac
+            gh pr comment "$PR_NUMBER" -R "$REPO" --body "$comment_body"
+            echo "proceed_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "proceed_publish=true" >> "$GITHUB_OUTPUT"
+          printf 'has_auto_merge=%s\n' "$has_auto_merge" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout exact PR commit for validated publish
+        if: steps.gate.outputs.proceed_publish == 'true'
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.pr.sha }}
+          path: pr-repo
+          fetch-depth: 0
+          token: ${{ secrets.DEPENDABOT_PUBLISH_PAT }}
+          persist-credentials: false
+
+      - name: Apply candidate patch, validate security invariants, commit, push, and comment
+        if: steps.gate.outputs.proceed_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.DEPENDABOT_PUBLISH_PAT }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ matrix.pr.number }}
+          PR_BRANCH: ${{ matrix.pr.branch }}
+          PR_SHA: ${{ matrix.pr.sha }}
+          HAS_AUTO_MERGE: ${{ steps.gate.outputs.has_auto_merge }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          actual_head="$(git -C pr-repo rev-parse HEAD)"
+          if [ "$actual_head" != "$PR_SHA" ]; then
+            comment_body="$(printf 'Copilot autofix aborted: checked-out commit `%s` did not match expected `%s`. No changes were pushed. ([Workflow run](%s))\n' "$actual_head" "$PR_SHA" "$RUN_URL")"
+            gh pr comment "$PR_NUMBER" -R "$REPO" --body "$comment_body"
+            exit 1
+          fi
+
+          patch_file="$RUNNER_TEMP/autofix-patch/candidate.patch"
+          if ! git -C pr-repo apply --cached --check "$patch_file"; then
+            comment_body="$(printf 'Copilot autofix aborted: candidate patch could not be applied cleanly to commit `%s`. No changes were pushed. ([Workflow run](%s))\n' "$PR_SHA" "$RUN_URL")"
+            gh pr comment "$PR_NUMBER" -R "$REPO" --body "$comment_body"
+            exit 1
+          fi
+          git -C pr-repo apply --cached "$patch_file"
+
+          git -C pr-repo -c core.quotePath=false diff --cached --no-renames --raw > "$RUNNER_TEMP/staged.raw"
+          git -C pr-repo show "${PR_SHA}:package.json" > "$RUNNER_TEMP/base-package.json" 2>/dev/null || rm -f "$RUNNER_TEMP/base-package.json"
+          git -C pr-repo show ":package.json" > "$RUNNER_TEMP/cand-package.json" 2>/dev/null || rm -f "$RUNNER_TEMP/cand-package.json"
+          git -C pr-repo show "${PR_SHA}:.github/workflows/ci.yml" > "$RUNNER_TEMP/base-ci.yml" 2>/dev/null || rm -f "$RUNNER_TEMP/base-ci.yml"
+          git -C pr-repo show ":.github/workflows/ci.yml" > "$RUNNER_TEMP/cand-ci.yml" 2>/dev/null || rm -f "$RUNNER_TEMP/cand-ci.yml"
+
+          set +e
+          validation_json="$(node trusted-tool/.github/scripts/dependabot-autofix.mjs validate-patch \
+            --raw-diff-file "$RUNNER_TEMP/staged.raw" \
+            --base-pkg-file "$RUNNER_TEMP/base-package.json" \
+            --cand-pkg-file "$RUNNER_TEMP/cand-package.json" \
+            --base-ci-file "$RUNNER_TEMP/base-ci.yml" \
+            --cand-ci-file "$RUNNER_TEMP/cand-ci.yml" \
+            --patch-file "$patch_file")"
+          val_exit=$?
+          set -e
+
+          if [ "$val_exit" -ne 0 ]; then
+            reasons="$(printf '%s' "$validation_json" | jq -r '.errors[]?' | sed 's/^/- /')"
+            comment_body="$(printf 'Copilot autofix aborted: candidate-tree security validation rejected the patch. No changes were pushed.\n\nRejected checks:\n%s\n\n([Workflow run](%s))\n' "$reasons" "$RUN_URL")"
+            gh pr comment "$PR_NUMBER" -R "$REPO" --body "$comment_body"
+            exit 1
+          fi
+
+          changed_files="$(git -C pr-repo diff --cached --name-only)"
+          git -C pr-repo config user.name "github-actions[bot]"
+          git -C pr-repo config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C pr-repo commit -m "fix(deps): repair CI failure on Dependabot PR #${PR_NUMBER}"
+
+          auth_header="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          remote_head="$(git -C pr-repo -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
+            ls-remote origin "refs/heads/${PR_BRANCH}" | awk '{print $1}')"
+          if [ "$remote_head" != "$PR_SHA" ]; then
+            unset auth_header
+            comment_body="$(printf 'Copilot autofix aborted before push: remote branch `%s` moved from `%s` to `%s`. No changes were pushed. ([Workflow run](%s))\n' "$PR_BRANCH" "$PR_SHA" "${remote_head:-missing}" "$RUN_URL")"
+            gh pr comment "$PR_NUMBER" -R "$REPO" --body "$comment_body"
+            exit 0
+          fi
+
+          git -C pr-repo -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" \
+            push origin "HEAD:refs/heads/${PR_BRANCH}"
+          unset auth_header
+
+          # Mark PR as having a pushed autofix commit so reconcile_behind can update it if BEHIND.
+          gh label create "copilot-autofix-pushed" -R "$REPO" \
+            --color "0e8a16" \
+            --description "Copilot autofix pushed a verified commit to this PR" \
+            --force || true
+          gh pr edit "$PR_NUMBER" -R "$REPO" --add-label "copilot-autofix-pushed" || \
+            echo "::warning::Failed to apply copilot-autofix-pushed label on PR #${PR_NUMBER}."
+
+          if [ "$HAS_AUTO_MERGE" = "true" ]; then
+            auto_merge_status="Auto-merge was already enabled; CI will re-run on the new commit."
+          elif gh pr merge "$PR_NUMBER" -R "$REPO" --auto --squash; then
+            auto_merge_status="Auto-merge (squash) has been enabled; CI will re-run on the new commit."
+          else
+            auto_merge_status="Warning: enabling auto-merge failed; CI will re-run on the new commit, but manual merge or re-enabling auto-merge may be required."
+          fi
+
+          file_list="$(printf '%s\n' "$changed_files" | sed 's/^/- `/; s/$/`/')"
+          comment_body="$(printf 'Copilot autofix applied a minimal fix (verified by isolated zero-token `npm test` and candidate-tree security validation).\n\nChanged files:\n%s\n\n%s ([Workflow run](%s))\n' "$file_list" "$auto_merge_status" "$RUN_URL")"
+          gh pr comment "$PR_NUMBER" -R "$REPO" --body "$comment_body"
+
+  reconcile_behind:
+    needs: discover
+    if: github.ref == 'refs/heads/main' && needs.discover.result == 'success' && needs.discover.outputs.behind_count != '0' && inputs.dry_run != true && needs.discover.outputs.has_publish_pat == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Update branch on pushed BEHIND Dependabot PRs
+        env:
+          GH_TOKEN: ${{ secrets.DEPENDABOT_PUBLISH_PAT }}
+          REPO: ${{ github.repository }}
+          BEHIND_MATRIX: ${{ needs.discover.outputs.behind_matrix }}
+        run: |
+          set -euo pipefail
+
+          while IFS= read -r encoded_pr; do
+            [ -z "$encoded_pr" ] && continue
+            pr_item="$(printf '%s' "$encoded_pr" | base64 -d)"
+            num="$(printf '%s' "$pr_item" | jq -r '.number')"
+            expected_sha="$(printf '%s' "$pr_item" | jq -r '.sha')"
+
+            pr_view="$(gh pr view "$num" -R "$REPO" --json state,isDraft,isCrossRepository,author,baseRefName,headRefOid,labels,mergeStateStatus)"
+            pr_state="$(printf '%s' "$pr_view" | jq -r '.state')"
+            is_draft="$(printf '%s' "$pr_view" | jq -r '.isDraft')"
+            is_cross_repo="$(printf '%s' "$pr_view" | jq -r '.isCrossRepository')"
+            base_ref_name="$(printf '%s' "$pr_view" | jq -r '.baseRefName')"
+            head_oid="$(printf '%s' "$pr_view" | jq -r '.headRefOid')"
+            merge_state="$(printf '%s' "$pr_view" | jq -r '.mergeStateStatus // ""')"
+            author_is_bot="$(printf '%s' "$pr_view" | jq -r '.author.is_bot // false')"
+            author_login="$(printf '%s' "$pr_view" | jq -r '.author.login // ""')"
+            has_pushed_label="$(printf '%s' "$pr_view" | jq -r '[.labels[]?.name] | index("copilot-autofix-pushed") != null')"
+
+            is_dependabot="false"
+            if [ "$author_is_bot" = "true" ]; then
+              case "$author_login" in
+                "app/dependabot"|"dependabot[bot]"|"dependabot") is_dependabot="true" ;;
+              esac
+            fi
+
+            if [ "$pr_state" != "OPEN" ] \
+              || [ "$is_draft" != "false" ] \
+              || [ "$is_cross_repo" != "false" ] \
+              || [ "$base_ref_name" != "main" ] \
+              || [ "$is_dependabot" != "true" ] \
+              || [ "$has_pushed_label" != "true" ] \
+              || [ "$merge_state" != "BEHIND" ] \
+              || [ "$head_oid" != "$expected_sha" ]; then
+              echo "Skipping branch update for PR #${num}: TOCTOU conditions no longer match (state=${pr_state}, draft=${is_draft}, crossRepo=${is_cross_repo}, base=${base_ref_name}, dependabot=${is_dependabot}, pushedLabel=${has_pushed_label}, mergeState=${merge_state}, head=${head_oid}, expected=${expected_sha})."
+              continue
+            fi
+
+            echo "Updating branch for pushed BEHIND Dependabot PR #${num} at ${expected_sha}"
+            if ! gh api -X PUT "repos/${REPO}/pulls/${num}/update-branch" -f "expected_head_sha=${expected_sha}"; then
+              echo "::warning::Failed to update branch for PR #${num} (possible merge conflict or head changed); continuing."
+            fi
+          done < <(printf '%s' "$BEHIND_MATRIX" | jq -r '.[] | @base64')
