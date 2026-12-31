@@ -115,6 +115,91 @@ async function setup(t, { configFile, env: extraEnv = {} } = {}) {
   return { server, env, transcriptPath, stateDir, cursorDir, cursorFile: path.join(cursorDir, `${CONVERSATION_ID}.json`), payload };
 }
 
+test("T3 Worker attribution survives a truncated opening across Stops without exporting the full prompt", async (t) => {
+  const { server, env, transcriptPath, payload } = await setup(t, { env: { AGY_LANGFUSE_AGENT_NAME: "antigravity-controller" } });
+  const full = [
+    "<USER_REQUEST>", "/plan <t3_code_instructions>" + "x".repeat(5400) + "</t3_code_instructions>", "", "<user_request>",
+    '[T3 Code: the agent in T3 thread "parent-1" sent this message, not the user.]', "",
+    "Act as the review sub-agent for this task.", "full-only-marker", "y".repeat(1500), "</user_request>", "</USER_REQUEST>",
+  ].join("\n");
+  const compact = full.slice(0, 1500) + "\n<truncated 4200 bytes>\n" + full.slice(5700);
+  const first = [{ ...userInput(0, 0, compact), truncated_fields: ["content"] }, plannerResponse(1, 1)];
+  writeJsonl(transcriptPath, first);
+  writeJsonl(path.join(path.dirname(transcriptPath), "transcript_full.jsonl"), [userInput(0, 0, full), plannerResponse(1, 1)]);
+  const initial = await syncTranscriptToLangfuse({ ...payload, lastUserInput: full }, { env });
+  assert.equal(initial.lastStepIndex, 1);
+
+  writeJsonl(transcriptPath, [...first, userInput(2, 2, "continue"), plannerResponse(3, 3)]);
+  const later = await syncTranscriptToLangfuse({ ...payload, lastUserInput: "continue" }, { env });
+  assert.deepEqual(later, { synced: true, turnsCount: 1, spansCount: 2, lastStepIndex: 3 });
+  assert.equal(server.requests.length, 2);
+  for (const req of server.requests) {
+    assert.doesNotMatch(req.raw, /full-only-marker/);
+    for (const span of otlpSpans(req.body)) {
+      const attrs = stringAttrs(span);
+      assert.equal(attrs["langfuse.observation.metadata.agent"], "antigravity-worker");
+      assert.equal(attrs["langfuse.observation.metadata.t3.delegated"], "true");
+      assert.equal(attrs["langfuse.observation.metadata.t3.role"], "review");
+      assert.equal(attrs["langfuse.observation.metadata.t3.parent_thread"], "parent-1");
+    }
+  }
+});
+
+test("T3 opening recovery requires truncated content and a complete record in a regular sibling file", async (t) => {
+  const { server, env, transcriptPath, payload } = await setup(t, { env: { AGY_LANGFUSE_AGENT_NAME: "antigravity-controller" } });
+  const sibling = path.join(path.dirname(transcriptPath), "transcript_full.jsonl");
+  const brief = "Act as the review sub-agent for this task.";
+  const marked = userInput(0, 0, "start\n<truncated 4200 bytes>\nend");
+  async function check(conversationId, opening, expectedAgent) {
+    writeJsonl(transcriptPath, [opening, plannerResponse(1, 1)]);
+    const result = await syncTranscriptToLangfuse({ ...payload, conversationId, lastUserInput: opening.content }, { env });
+    assert.equal(result.synced, true, conversationId);
+    const attrs = stringAttrs(otlpSpans(server.requests.at(-1).body)[0]);
+    assert.equal(attrs["langfuse.observation.metadata.agent"], expectedAgent, conversationId);
+  }
+
+  writeJsonl(sibling + ".other", [userInput(0, 0, brief)]);
+  fs.symlinkSync(sibling + ".other", sibling);
+  await check("symlink", marked, "antigravity-controller");
+  fs.unlinkSync(sibling);
+  writeJsonl(sibling, [userInput(0, 0, brief + "a".repeat(512 * 1024))]);
+  await check("oversized", marked, "antigravity-controller");
+  writeJsonl(sibling, [userInput(0, 0, brief)]);
+  await check("intact", userInput(0, 0, "Explain this."), "antigravity-controller");
+  await check("marker", marked, "antigravity-worker");
+  await check("flag", { ...userInput(0, 0, "start ... end"), truncated_fields: ["content"] }, "antigravity-worker");
+});
+
+test("T3 opening recovery follows a symlinked parent and rejects a symlinked sibling file", async (t) => {
+  const { server, env, transcriptPath, payload } = await setup(t, { env: { AGY_LANGFUSE_AGENT_NAME: "antigravity-controller" } });
+  const logsDir = path.dirname(transcriptPath);
+  const linkedDir = path.join(makeTempDir(t), "linked-logs");
+  fs.symlinkSync(logsDir, linkedDir, "dir");
+
+  const opening = userInput(0, 0, "start\n<truncated 4200 bytes>\nend");
+  writeJsonl(transcriptPath, [opening, plannerResponse(1, 1)]);
+  const sibling = path.join(logsDir, "transcript_full.jsonl");
+  writeJsonl(sibling, [userInput(0, 0, "Act as the review sub-agent for this task.")]);
+
+  async function check(conversationId, expectedAgent) {
+    const result = await syncTranscriptToLangfuse({
+      ...payload,
+      conversationId,
+      transcriptPath: path.join(linkedDir, "transcript.jsonl"),
+      lastUserInput: opening.content,
+    }, { env });
+    assert.equal(result.synced, true);
+    const attrs = stringAttrs(otlpSpans(server.requests.at(-1).body)[0]);
+    assert.equal(attrs["langfuse.observation.metadata.agent"], expectedAgent);
+  }
+
+  await check("linked-parent", "antigravity-worker");
+  const target = sibling + ".other";
+  fs.renameSync(sibling, target);
+  fs.symlinkSync(target, sibling);
+  await check("linked-sibling", "antigravity-controller");
+});
+
 test("each user turn becomes one OTLP v4 trace with deterministic IDs, and the cursor makes re-runs idempotent", async (t) => {
   const { server, env, transcriptPath, cursorDir, cursorFile, payload } = await setup(t);
 

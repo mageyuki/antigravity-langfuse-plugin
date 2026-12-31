@@ -18,8 +18,9 @@ and exports OpenTelemetry spans to Langfuse v4 (`POST /api/public/otel/v1/traces
   Langfuse has accepted. Anything not yet both accepted and recorded is sent again on the
   next `Stop`, always with the same trace/span IDs, so Langfuse can deduplicate re-sent spans
   instead of creating new ones.
-- **Privacy mode.** `captureIo: false` sends timing, model, token usage and anonymous tool
-  and subagent activity without any prompt, response, thinking or tool content.
+- **Privacy mode.** `captureIo: false` omits prompts, replies, thinking and raw tool input
+  and output. It retains timing, model, token usage and [T3 Code delegation](#t3-code-delegation)
+  metadata when available.
 - **Your Langfuse keys never end up in spans.** They are redacted from every exported
   attribute, even if a tool read a file that contains them.
 - **Optional release and skill tracking.** Tag every span with a release, either a fixed value
@@ -113,7 +114,7 @@ looking for credentials. `environment` is the other exception: a valid
 | `traceName` | `AGY_LANGFUSE_TRACE_NAME` | `antigravity.turn` | Langfuse trace name. |
 | `turnSpanName` | `AGY_LANGFUSE_TURN_SPAN_NAME` | `antigravity.turn` | Name of the root span (one per user turn). |
 | `generationName` | `AGY_LANGFUSE_GENERATION_NAME` | `antigravity.generation` | Name of each model-generation span. |
-| `agentName` | `AGY_LANGFUSE_AGENT_NAME` | `antigravity` | Value of `metadata.agent` on all observations. |
+| `agentName` | `AGY_LANGFUSE_AGENT_NAME` | `antigravity` | Base value of `metadata.agent`. [T3 Code Workers](#t3-code-delegation) replace a trailing `-controller` with `-worker`. |
 | `timeoutMs` | `AGY_LANGFUSE_TIMEOUT_MS` | `3000` | HTTP timeout of the export in milliseconds (positive integer, at most `8000`; larger values are clamped). |
 | `release` | `AGY_LANGFUSE_RELEASE` | none | A fixed release value set on every span (see [Release](#release)). |
 | `releasePrompt` | none | none | `{ "name", "file" }`: use the Langfuse prompt version of a local rule file as the release (see [Release](#release)). |
@@ -188,7 +189,7 @@ Keys in the config file or environment still override the credential file field 
 ```
 
 Langfuse still receives timing, model names, token usage, session IDs, workspace paths and
-anonymous tool and subagent activity, but no prompt, response, thinking or tool content.
+tool and subagent activity, including T3 delegation metadata when present.
 See [What `captureIo` controls](#what-captureio-controls) for the exact list.
 
 ### Example: custom names
@@ -499,7 +500,7 @@ is the original size:
 | prompts, replies, thinking, tool arguments and results, subagent instructions and replies | 64 KiB (65,536 bytes) |
 | `toolCalls` | 4 KiB (4,096 bytes) |
 | tool error text, subagent `role` and `typeName`, `truncatedFields` | 2 KiB (2,048 bytes) |
-| tool span names | 256 bytes |
+| tool span names and individual T3 delegation fields | 256 bytes |
 
 Values that are JSON text (tool arguments, `toolCalls`, `truncatedFields`, and a
 generation's `{"turnUserInput", "stepIndex"}` input or `{"toolCalls": [...]}` output) are no
@@ -517,7 +518,7 @@ Turn span attributes:
 | `langfuse.trace.output`, `langfuse.observation.output` | last non-empty model reply of the turn (only when `captureIo` is on) |
 | `langfuse.trace.tags` | `skill:<name>` for each skill the turn loaded (see below; only when `captureIo` is on and at least one skill was loaded) |
 | `langfuse.observation.metadata.source` | `antigravity` |
-| `langfuse.observation.metadata.agent` | `agentName` |
+| `langfuse.observation.metadata.agent` | `agentName` with the [T3 Worker suffix rule](#t3-code-delegation) |
 | `langfuse.observation.metadata.modelName` | model reported by Antigravity |
 | `langfuse.observation.metadata.workspacePaths` | JSON array of workspace paths |
 | `langfuse.trace.metadata.source` / `.modelName` / `.workspacePaths` | same values on the trace |
@@ -536,7 +537,7 @@ Generation span attributes:
 | `langfuse.observation.usage_details` | `{"input": n, "output": n, "cache_read": n}` |
 | `langfuse.observation.input` | user prompt for the first generation, `{"turnUserInput", "stepIndex"}` for later ones (only when `captureIo` is on) |
 | `langfuse.observation.output` | response text, or `{"toolCalls": [...]}` when the step only called tools (only when `captureIo` is on) |
-| `langfuse.observation.metadata.agent` | `agentName` |
+| `langfuse.observation.metadata.agent` | same as the turn or subagent span |
 | `langfuse.observation.metadata.variant` | effort suffix (`none`, `low`, `medium`, `high`, `xhigh`, `max`) or `default` |
 | `langfuse.observation.metadata.source` | `antigravity` |
 | `langfuse.observation.metadata.toolCalls` | JSON array of tool names (only when `captureIo` is on) |
@@ -554,7 +555,7 @@ Tool span attributes:
 | `langfuse.observation.input` | the call's arguments as JSON, with Antigravity's JSON-encoded argument values decoded (only when `captureIo` is on) |
 | `langfuse.observation.output` | the tool result text (only when `captureIo` is on) |
 | `langfuse.observation.level`, `langfuse.observation.status_message` | see the table below |
-| `langfuse.observation.metadata.source` / `.agent` | `antigravity` / `agentName` |
+| `langfuse.observation.metadata.source` / `.agent` | `antigravity` / same agent as the turn or subagent span |
 | `langfuse.observation.metadata.stepIndex` | transcript step of the result |
 | `langfuse.observation.metadata.plannerStepIndex` / `.toolCallIndex` | step of the response that made the call, and the call's position in it |
 | `langfuse.observation.metadata.status` | `DONE`, `ERROR`, `CANCELED` or `UNKNOWN` |
@@ -596,6 +597,42 @@ from the `Created At:` / `Completed At:` lines at the top of the result. A turn 
 span ends at the latest of these. Invalid or out-of-range timestamps fall back to the
 current time, and an end time never precedes its start time.
 
+### T3 Code delegation
+
+The plugin recognizes a Worker by the T3 sender banner or the opening instruction
+`Act as the <role> sub-agent for this task.` in the first user request. It checks the
+brief inside T3's request wrapper, including the optional `/plan` prefix. A quoted
+example in prose does not count.
+
+When the first user input in `transcript.jsonl` is truncated, each `Stop` can read
+up to 512 KiB from the start of the adjacent `transcript_full.jsonl`. The plugin uses
+the matching opening request only for Worker attribution. Exported prompts still
+come from the compact transcript. If the full opening is unavailable, the first
+turn's `lastUserInput` or a later sender banner can supply missing metadata.
+
+For every turn, generation and tool in that conversation, a trailing `-controller`
+in `agentName` becomes `-worker` (case-insensitive). For example,
+`antigravity-controller` becomes `antigravity-worker`. Other names stay unchanged.
+Worker turns and generations carry `langfuse.observation.metadata.t3.delegated` as
+the string `"true"`, plus `t3.role` and `t3.parent_thread` when available.
+
+On the calling side, `mcp_t3-code_delegate_task` and `mcp_t3-code_task_status` tool
+spans record the following fields under `langfuse.observation.metadata.`. This also
+works for `mcp_t3-code_tool_call` with `name` set to `delegate_task` or `task_status`
+and the call parameters in `arguments`.
+
+| Field | Source |
+| --- | --- |
+| `t3.task_id`, `t3.child_thread_id` | `taskId`, `childThreadId` in the result |
+| `t3.target_provider`, `t3.target_model` | `providerInstanceId`, `model` in the result |
+| `t3.task_status` | `status` in the result, separate from the tool's execution status |
+| `t3.role` | `role` argument of `delegate_task` |
+
+Only complete top-level string fields from the JSON result are used. If Antigravity
+cuts out the middle, only fields before the cut count. Missing values are omitted.
+These identifiers help correlate work
+across providers. They leave the trace and session IDs unchanged.
+
 ### What `captureIo` controls
 
 With `captureIo: true` (the default) everything in the tables above is sent: prompts,
@@ -612,11 +649,14 @@ IDs, workspace paths and step numbers, plus:
 - one `antigravity.subagent` span per subagent instruction, hanging under the turn (or
   parent subagent) span instead of the tool span, with the subagent's model, depth,
   generations, token usage and anonymous tool spans.
+- [T3 Code delegation](#t3-code-delegation) metadata, including roles, task and thread
+  IDs, provider, model and task status. The plugin redacts configured Langfuse keys
+  before limiting each field to 256 UTF-8 bytes.
 
-It omits prompts, replies, thinking, tool names, arguments, results, exit codes, error
+It omits prompts, replies, thinking, tool names, raw arguments and results, exit codes, error
 text, skill names (no `langfuse.trace.tags` and no `langfuse.observation.skills_available`;
 the `skillDirs` directories are not even read, and no skill is looked up in Langfuse), and
-subagent instructions, replies, roles and conversation IDs.
+native Antigravity subagent instructions, replies, roles and conversation IDs.
 
 The release is not conversation content: `langfuse.release` and `releaseStatus` are sent
 with `captureIo: false` too. They consist of the release value or prompt name you configured
@@ -789,7 +829,8 @@ cursor file.
   command output), error text and subagent instructions are exported as they are, apart
   from your Langfuse keys. The plugin does not scrub anything else, so other secrets that
   appear in the conversation or in tool output reach Langfuse. Set `captureIo: false` to keep
-  all of that on your machine (see [What `captureIo` controls](#what-captureio-controls)).
+  raw inputs and outputs on your machine. [T3 delegation metadata](#t3-code-delegation)
+  is still sent (see [What `captureIo` controls](#what-captureio-controls)).
 - **Which files are read.** The plugin reads the transcript Antigravity names in the `Stop`
   payload and, for subagents, only transcripts inside the same brain directory that the
   conversation verifiably started, at most 3 levels deep and at most 64 per conversation
@@ -798,7 +839,9 @@ cursor file.
   names the opened file. These are path checks, not an atomic guarantee against a local user
   who can rename directories inside `<brainDir>` at the same moment. A modified cursor file
   cannot make the plugin read any other conversation or move spans into another trace, and
-  the `logAbsoluteUri` reported by `invoke_subagent` is never used. With `releasePrompt` the
+  the `logAbsoluteUri` reported by `invoke_subagent` is never used. If step `0` of
+  `transcript.jsonl` is truncated, the plugin reads up to 512 KiB from the start of the
+  adjacent `transcript_full.jsonl` to recover T3 attribution. With `releasePrompt` the
   plugin also reads the rule file you named, and with `skillDirs` (and `captureIo`) the
   directories you named and the text files of the skills in them that Langfuse lists. These
   files are opened without blocking, must be regular files and are read up to 1 MiB each.

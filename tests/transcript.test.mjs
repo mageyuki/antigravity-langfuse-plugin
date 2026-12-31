@@ -417,6 +417,202 @@ test("invoke_subagent results yield a child ID only from the top-level conversat
   );
 });
 
+const controller = { agentName: "antigravity-controller" };
+const banner = '[T3 Code: the agent in T3 thread "parent-1" sent this message, not the user.]';
+const brief = "Act as the review sub-agent for this task.";
+
+function t3Metadata(span) {
+  const prefix = "langfuse.observation.metadata.t3.";
+  return Object.fromEntries(
+    Object.entries(attrValues(span)).filter(([key]) => key.startsWith(prefix)).map(([key, value]) => [key.slice(prefix.length), value]),
+  );
+}
+
+test("T3 Worker attribution persists across turns, tools and later Stop exports", () => {
+  const prompt = [
+    "<t3_code_instructions>Instructions</t3_code_instructions>", "", "<user_request>",
+    banner, "", brief, "Review this change.", "</user_request>",
+  ].join("\n");
+  const turns = groupTranscriptTurns([
+    userInput(0, 0, prompt),
+    plannerResponse(1, 1),
+    userInput(2, 2, "Check again."),
+    plannerResponse(3, 3, { tool_calls: [toolCall("read_file")] }),
+    toolResult(4, 4, "file contents"),
+  ]);
+  const context = { conversationId: "worker", lastUserInput: "Check again." };
+  const { spans } = buildTurnsSpans(turns, context, controller);
+  assert.equal(spans.length, 5);
+  for (const span of spans) {
+    const attrs = attrValues(span);
+    assert.equal(attrs["langfuse.observation.metadata.agent"], "antigravity-worker");
+    assert.deepEqual(t3Metadata(span), attrs["langfuse.observation.type"] === "tool"
+      ? {} : { delegated: "true", role: "review", parent_thread: "parent-1" });
+  }
+  assert.deepEqual(buildTurnsSpans(turns, context, { ...controller, afterStepIndex: 1 }).spans, spans.slice(2));
+});
+
+test("T3 plan-mode briefs recognize the opening wrapper or sender but ignore examples in prose", () => {
+  const request = banner + "\n\n" + brief;
+  const wrapped = "/plan <t3_code_instructions>Setup</t3_code_instructions>\n\n<user_request>\n" + request;
+  for (const prompt of ["<USER_REQUEST>\n" + wrapped, "<user_request>\n/plan " + request, "Explain " + wrapped]) {
+    const { spans } = buildTurnsSpans(
+      groupTranscriptTurns([userInput(0, 0, prompt), plannerResponse(1, 1)]),
+      { conversationId: "c" }, controller,
+    );
+    const example = prompt.startsWith("Explain");
+    assert.equal(attrValues(spans[0])["langfuse.observation.metadata.agent"], example ? controller.agentName : "antigravity-worker");
+    assert.deepEqual(t3Metadata(spans[1]), example ? {} : { delegated: "true", role: "review", parent_thread: "parent-1" });
+  }
+});
+
+test("T3 role or sender alone identifies Workers and only a controller suffix is replaced", () => {
+  const wrapped = "<t3_code_instructions>Setup</t3_code_instructions>\n\n<user_request>\n" + brief;
+  for (const [prompt, agentName, expectedAgent, metadata] of [
+    [brief, "custom", "custom", { role: "review" }],
+    [wrapped, "x-CONTROLLER", "x-worker", { role: "review" }],
+    ["<USER_REQUEST>\n" + wrapped, "x-controller", "x-worker", { role: "review" }],
+    ["<USER_REQUEST>Act as the test sub-agent for this task.", "x-controller-v2", "x-controller-v2", { role: "test" }],
+    [banner + "\nDo this.", "x-controller", "x-worker", { parent_thread: "parent-1" }],
+  ]) {
+    const { spans } = buildTurnsSpans(
+      groupTranscriptTurns([userInput(0, 0, prompt), plannerResponse(1, 1)]),
+      { conversationId: "c" }, { agentName },
+    );
+    assert.equal(attrValues(spans[0])["langfuse.observation.metadata.agent"], expectedAgent);
+    assert.deepEqual(t3Metadata(spans[1]), { delegated: "true", ...metadata });
+  }
+});
+
+test("T3 attribution recovers a truncated opening from the first Stop or a later sender banner", () => {
+  const opening = { ...userInput(0, 0, "start ... end"), truncated_fields: ["content"] };
+  const entries = [opening, plannerResponse(1, 1)];
+  const first = buildTurnsSpans(groupTranscriptTurns(entries), { conversationId: "c", lastUserInput: brief }, controller);
+  assert.deepEqual(t3Metadata(first.spans[0]), { delegated: "true", role: "review" });
+  const later = buildTurnsSpans(
+    groupTranscriptTurns([...entries, userInput(2, 2, banner + "\nContinue"), plannerResponse(3, 3)]),
+    { conversationId: "c", lastUserInput: brief }, { ...controller, afterStepIndex: 1 },
+  );
+  assert.deepEqual(t3Metadata(later.spans[0]), { delegated: "true", parent_thread: "parent-1" });
+});
+
+test("T3 examples in Controller prose, Markdown and later requests do not reclassify the conversation", () => {
+  const prompt = ['Explain "' + brief + '"', "> " + brief, "```", brief, "```"].join("\n");
+  const { spans } = buildTurnsSpans(
+    groupTranscriptTurns([userInput(0, 0, prompt), plannerResponse(1, 1), userInput(2, 2, brief), plannerResponse(3, 3)]),
+    { conversationId: "c", lastUserInput: brief }, controller,
+  );
+  assert.equal(spans.length, 4);
+  for (const span of spans) {
+    assert.equal(attrValues(span)["langfuse.observation.metadata.agent"], controller.agentName);
+    assert.deepEqual(t3Metadata(span), {});
+  }
+});
+
+test("T3 fallback does not override an intact Controller prompt about truncated output", () => {
+  const entries = [userInput(0, 0, "Explain the truncated output."), plannerResponse(1, 1)];
+  const first = buildTurnsSpans(groupTranscriptTurns(entries), { conversationId: "c", lastUserInput: brief }, controller);
+  const later = buildTurnsSpans(
+    groupTranscriptTurns([...entries, userInput(2, 2, banner + "\nUpdate"), plannerResponse(3, 3)]),
+    { conversationId: "c" }, controller,
+  );
+  assert.deepEqual([t3Metadata(first.spans[0]), t3Metadata(later.spans[2])], [{}, {}]);
+});
+
+test("T3 direct and wrapped tools correlate full and preview results even with captureIo off", () => {
+  const result = {
+    taskId: "task-7", childThreadId: "child-9", providerInstanceId: "codex", model: "gpt-6.3-astra", status: "running",
+  };
+  const preview = "Result truncated.\nHere is a preview of the output:\n" +
+    JSON.stringify({ ...result, status: "completed", output: "private-text" }).slice(0, -2);
+  const expected = { task_id: "task-7", child_thread_id: "child-9", target_provider: "codex", target_model: "gpt-6.3-astra" };
+  for (const wrapper of ["direct", "flat", "object", "string"]) {
+    const call = (name, args) => {
+      if (wrapper === "direct") return toolCall("mcp_t3-code_" + name, args);
+      if (wrapper === "flat") return toolCall("mcp_t3-code_tool_call", { name, ...args });
+      return toolCall("mcp_t3-code_tool_call", {
+        name, arguments: wrapper === "string" ? JSON.stringify(args) : args, toolSummary: "private-text",
+      });
+    };
+    const target = { providerInstanceId: "requested", model: "requested-model" };
+    const turns = groupTranscriptTurns([
+      userInput(0, 0, "Delegate"),
+      plannerResponse(1, 1, {
+        tool_calls: [call("delegate_task", { role: "implementation", task: "private-text", target }), call("task_status", { taskId: "task-7" })],
+      }),
+      toolResult(2, 2, JSON.stringify(result)),
+      toolResult(3, 3, preview),
+    ]);
+    for (const captureIo of [true, false]) {
+      const { spans } = buildTurnsSpans(turns, { conversationId: "c" }, { ...controller, captureIo });
+      assert.deepEqual(spans.map(t3Metadata), [
+        {}, {}, { ...expected, task_status: "running", role: "implementation" }, { ...expected, task_status: "completed" },
+      ]);
+      if (!captureIo) assert.doesNotMatch(JSON.stringify(spans), /private-text|mcp_t3-code/);
+    }
+  }
+});
+
+test("T3 middle-truncated results retain only complete fields before the cut, with or without a preview header", () => {
+  const prefix = '{"taskId":"task-7","childThreadId":"child-9","status":"running","providerInstanceId":"codex","model":"gpt-6.3-astra","summary":"AAA';
+  const suffix = 'ZZZ","status":"untrusted"}';
+  const { spans } = buildTurnsSpans(groupTranscriptTurns([
+    userInput(0, 0, "Delegate"),
+    plannerResponse(1, 1, {
+      tool_calls: [toolCall("mcp_t3-code_task_status"), toolCall("mcp_t3-code_delegate_task", { role: "research" })],
+    }),
+    toolResult(2, 2, prefix + "\n<truncated 6341 of 16139 bytes from the middle of the output>\n" + suffix),
+    toolResult(3, 3, "Here is a preview with the middle of the output truncated:\n" + prefix + "\r\n<truncated 2500 bytes>\r\n" + suffix),
+  ]), { conversationId: "c" }, { captureIo: false });
+  const expected = {
+    task_id: "task-7", child_thread_id: "child-9", task_status: "running", target_provider: "codex", target_model: "gpt-6.3-astra",
+  };
+  assert.deepEqual(spans.slice(2).map(t3Metadata), [expected, { ...expected, role: "research" }]);
+});
+
+test("T3 tool metadata ignores unrelated calls, malformed results, nested data and incomplete strings", () => {
+  const body = '{"taskId":"unrelated"}';
+  const { spans } = buildTurnsSpans(groupTranscriptTurns([
+    userInput(0, 0, "q"),
+    plannerResponse(1, 1, {
+      tool_calls: [
+        toolCall("other"),
+        toolCall("mcp_t3-code_tool_call", { name: "other" }),
+        toolCall("mcp_t3-code_delegate_task", { role: "design" }),
+        toolCall("mcp_t3-code_task_status"),
+        toolCall("mcp_t3-code_task_status"),
+      ],
+    }),
+    toolResult(2, 2, body),
+    toolResult(3, 3, body),
+    toolResult(4, 4, "{broken"),
+    toolResult(5, 5, '{"taskId":42,"model":{"model":"nested"},"output":{"status":"private"}}'),
+    toolResult(6, 6, 'Here is a preview:\n{"taskId":"one","output":{"model":"private"},"childThreadId":"two","status":"cut'),
+  ]), { conversationId: "c" }, { captureIo: false });
+  assert.deepEqual(spans.slice(2).map(t3Metadata), [{}, {}, { role: "design" }, {}, { task_id: "one", child_thread_id: "two" }]);
+});
+
+test("T3 structural fields are redacted and byte bounded without capturing conversation content", () => {
+  const marker = "synthetic-marker";
+  const long = marker + "日".repeat(300);
+  const { spans } = buildTurnsSpans(groupTranscriptTurns([
+    userInput(0, 0, banner.replace("parent-1", long) + "\n" + brief.replace("review", marker)),
+    plannerResponse(1, 1, { tool_calls: [toolCall("mcp_t3-code_delegate_task", { role: marker })] }),
+    toolResult(2, 2, JSON.stringify({ taskId: marker, childThreadId: marker, providerInstanceId: marker, model: long, status: marker })),
+  ]), { conversationId: "c" }, { ...controller, captureIo: false, secretKey: marker });
+  const [turn, generation, tool] = spans.map(t3Metadata);
+  assert.deepEqual(turn, generation);
+  assert.equal(turn.role, "[REDACTED]");
+  for (const field of ["role", "task_id", "child_thread_id", "target_provider", "task_status"]) {
+    assert.equal(tool[field], "[REDACTED]");
+  }
+  for (const value of [turn.parent_thread, tool.target_model]) {
+    assert.match(value, /^\[REDACTED\]日+\n\[truncated by /);
+    assert.ok(Buffer.byteLength(value) <= 256);
+  }
+  assert.doesNotMatch(JSON.stringify(spans), /synthetic-marker|Act as the/);
+});
+
 test("buildTurnsSpans keeps its original result shape on top of the unit builder", () => {
   const turns = groupTranscriptTurns([
     userInput(0, 0, "q"),
