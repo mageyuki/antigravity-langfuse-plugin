@@ -19,6 +19,7 @@ export { CONVERSATION_ID_RE };
 
 /** Serialized size limit (UTF-8 bytes) of the OTLP payload sent by one Stop. Never exceeded. */
 export const MAX_EXPORT_BYTES = 1048576;
+const MAX_OPENING_BYTES = 512 * 1024;
 /** How long a cursor write waits for another Stop's cursor lock before giving up. */
 const CURSOR_LOCK_TIMEOUT_MS = 250;
 /** A cursor lock file older than this was left behind by a crashed writer and is removed. */
@@ -489,29 +490,58 @@ function readTranscriptEntries(transcriptPath) {
 }
 
 /**
- * Read a subagent transcript whose path was already verified by `resolveSubagentTranscriptPath`.
+ * Read a subagent transcript or a bounded prefix of the root's full transcript.
  * The file is opened without following a final-component symlink (`O_NOFOLLOW`) and without
  * blocking on a FIFO (`O_NONBLOCK`), must be a regular file, and is read only if, after opening,
  * the path still resolves to itself and still names the very file that was opened (same device
  * and inode). This narrows, but cannot fully close, the window for a local user who can swap
  * directories inside the brain directory while it is being read.
  * @param {string} transcriptPath
+ * @param {number} [maxBytes]
  */
-function readSubagentTranscriptEntries(transcriptPath) {
+function readVerifiedTranscriptEntries(transcriptPath, maxBytes) {
   const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
   const fd = fs.openSync(transcriptPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   try {
     const opened = fs.fstatSync(fd);
     if (!opened.isFile()) {
-      throw new Error("Subagent transcript is not a regular file.");
+      throw new Error("Transcript is not a regular file.");
     }
     const current = fs.lstatSync(transcriptPath);
     if (fs.realpathSync(transcriptPath) !== transcriptPath || current.dev !== opened.dev || current.ino !== opened.ino) {
-      throw new Error("Subagent transcript changed while it was opened.");
+      throw new Error("Transcript changed while it was opened.");
     }
-    return filterStepEntries(fs.readFileSync(fd, "utf8"));
+    if (maxBytes === undefined) return filterStepEntries(fs.readFileSync(fd, "utf8"));
+
+    const prefix = Buffer.alloc(Math.min(maxBytes, opened.size));
+    let offset = 0;
+    while (offset < prefix.length) {
+      const read = fs.readSync(fd, prefix, offset, prefix.length - offset, offset);
+      if (!read) break;
+      offset += read;
+    }
+    return filterStepEntries(prefix.toString("utf8", 0, offset));
   } finally {
     fs.closeSync(fd);
+  }
+}
+
+function hasTruncatedContent(turn) {
+  const fields = turn.userEntry.truncated_fields;
+  return (Array.isArray(fields) && fields.includes("content")) || /\r?\n<truncated \d+/i.test(turn.userText);
+}
+
+/** Recover attribution only. Exported prompts and cursor positions still come from the compact transcript. */
+function readOpeningUserInput(transcriptPath, opening) {
+  if (!opening || !hasTruncatedContent(opening)) return;
+  try {
+    const real = fs.realpathSync(transcriptPath);
+    if (path.basename(real) !== "transcript.jsonl") return;
+    const sibling = path.join(path.dirname(real), "transcript_full.jsonl");
+    const [full] = groupTranscriptTurns(readVerifiedTranscriptEntries(sibling, MAX_OPENING_BYTES));
+    if (full?.startStepIndex === opening.startStepIndex && !hasTruncatedContent(full)) return full.userText;
+  } catch {
+    // The optional full transcript may be absent or unreadable. Keep the compact transcript usable.
   }
 }
 
@@ -772,9 +802,11 @@ export async function syncTranscriptToLangfuse(payload, { env = process.env, loo
     // Group the whole transcript before applying the cursor: a Stop can fire several times
     // within one user turn, and responses or tool results appended after an earlier export still
     // belong to the turn that started before the cursor.
+    const turns = groupTranscriptTurns(entries);
+    const openingUserInput = readOpeningUserInput(transcriptPath, turns[0]);
     const root = buildConversationUnits(
-      groupTranscriptTurns(entries),
-      { conversationId, workspacePaths, modelName, lastUserInput },
+      turns,
+      { conversationId, workspacePaths, modelName, lastUserInput, openingUserInput },
       { ...config, afterStepIndex: cursor.lastStepIndex, exportContext },
     );
 
@@ -831,7 +863,7 @@ export async function syncTranscriptToLangfuse(payload, { env = process.env, loo
           }
           let childEntries;
           try {
-            childEntries = readSubagentTranscriptEntries(childPath);
+            childEntries = readVerifiedTranscriptEntries(childPath);
           } catch {
             continue; // Not readable (yet), or no longer a regular file; retried on the next Stop.
           }

@@ -489,11 +489,13 @@ function lastNonEmpty(responses, field) {
   return null;
 }
 
-/** The complete JSON object text starting at `text[start]` ("{"), or null when it never closes. */
-function jsonObjectTextAt(text, start) {
+/** For truncated previews only, allow closing the object after its last complete top-level string value. */
+function jsonObjectTextAt(text, start, allowPreview = false) {
   let depth = 0;
   let inString = false;
   let escaped = false;
+  let readingValue = false;
+  let previewEnd = 0;
   for (let i = start; i < text.length; i += 1) {
     const char = text[i];
     if (inString) {
@@ -503,9 +505,14 @@ function jsonObjectTextAt(text, start) {
         escaped = true;
       } else if (char === '"') {
         inString = false;
+        if (allowPreview && depth === 1 && readingValue) {
+          previewEnd = i + 1;
+        }
       }
     } else if (char === '"') {
       inString = true;
+    } else if (allowPreview && depth === 1 && (char === ":" || char === ",")) {
+      readingValue = char === ":";
     } else if (char === "{" || char === "[") {
       depth += 1;
     } else if (char === "}" || char === "]") {
@@ -515,7 +522,7 @@ function jsonObjectTextAt(text, start) {
       }
     }
   }
-  return null;
+  return previewEnd ? text.slice(start, previewEnd) + "}" : null;
 }
 
 /**
@@ -599,6 +606,104 @@ function extractInvokedConversationId(body) {
   return typeof id === "string" && CONVERSATION_ID_RE.test(id) ? id : null;
 }
 
+const T3_SENDER_RE = new RegExp('^\\[T3 Code: the agent in T3 thread "([^"\\r\\n]+)" sent this message, not the user\\.\\]');
+const T3_ROLE_RE = /^Act as the ([A-Za-z0-9_-]+) sub-agent for this task\./;
+
+/** Only inspect the start of the brief, so examples in prose or Markdown do not change attribution. */
+function t3Brief(text) {
+  // Antigravity may wrap the entire T3 prompt in its own USER_REQUEST element.
+  let brief = typeof text === "string" ? text.trimStart().replace(/^<(?:user_request|USER_REQUEST)>\s*/, "") : "";
+  brief = brief.replace(/^\/plan\s+/, "");
+  const outerSender = T3_SENDER_RE.exec(brief);
+  if (outerSender) {
+    brief = brief.slice(outerSender[0].length).trimStart();
+  }
+  brief = brief.replace(/^(?:<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>\s*)?<(?:user_request|USER_REQUEST)>\s*/, "");
+  const sender = T3_SENDER_RE.exec(brief);
+  if (sender) {
+    brief = brief.slice(sender[0].length).trimStart();
+  }
+  return { role: T3_ROLE_RE.exec(brief)?.[1], parent_thread: (outerSender ?? sender)?.[1] };
+}
+
+function t3WorkerMetadata(turns, { openingUserInput, lastUserInput }) {
+  const opening = turns[0];
+  if (!opening) return {};
+  const worker = t3Brief(opening.userText);
+  const truncated =
+    !opening.userText ||
+    opening.userEntry?.truncated_fields?.length ||
+    /(?:\.\.\.|…|[\[<(])[^\r\n]{0,80}\b(?:truncated|omitted)\b/i.test(opening.userText);
+  // The Stop payload describes the latest turn. Never use a later request as the opening brief.
+  for (const input of [openingUserInput, truncated && turns.length === 1 ? lastUserInput : undefined]) {
+    if (!input || input === opening.userText) continue;
+    const fallback = t3Brief(input);
+    worker.role ??= fallback.role;
+    worker.parent_thread ??= fallback.parent_thread;
+  }
+  if (truncated || worker.role) {
+    for (let i = 1; !worker.parent_thread && i < turns.length; i += 1) {
+      worker.parent_thread = t3Brief(turns[i].userText).parent_thread;
+    }
+  }
+  return worker.role || worker.parent_thread ? { delegated: "true", ...worker } : {};
+}
+
+function tryParseJsonObject(text) {
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseT3Result(body) {
+  const text = body.trimStart();
+  const preview = !text.startsWith("{") && /Here is a preview[^\r\n{]*(?:\r?\n\s*)?(?=\{)/.exec(text);
+  if (!preview && !text.startsWith("{")) return null;
+  const json = preview ? text.slice(preview.index + preview[0].length) : text;
+  const result = tryParseJsonObject(json);
+  if (result) return result;
+
+  // A middle-truncated string can still have a closing quote and brace in the surviving tail.
+  const cut = json.search(/\r?\n<truncated \d+/i);
+  if (cut < 0 && !preview) return null;
+  const prefix = cut < 0 ? json : json.slice(0, cut);
+  return tryParseJsonObject(jsonObjectTextAt(prefix, 0, true));
+}
+
+/** Read only the orchestration result itself, never identifiers in nested task output. */
+function extractT3DelegationResult(toolName, argsFn, body) {
+  const fields = {};
+  const wrapper = toolName === "mcp_t3-code_tool_call" ? argsFn() : null;
+  if (toolName === "mcp_t3-code_delegate_task" || wrapper?.name === "delegate_task") {
+    const inner = wrapper?.arguments;
+    const args = typeof inner === "string" ? tryParseJsonObject(inner) : inner && typeof inner === "object" ? inner : argsFn();
+    fields.role = args?.role;
+  } else if (toolName !== "mcp_t3-code_task_status" && wrapper?.name !== "task_status") {
+    return fields;
+  }
+
+  const result = parseT3Result(body);
+  if (result) {
+    fields.task_id = result.taskId;
+    fields.child_thread_id = result.childThreadId;
+    fields.target_provider = result.providerInstanceId;
+    fields.target_model = result.model;
+    fields.task_status = result.status;
+  }
+  return fields;
+}
+
+function captureT3Metadata(fields, capture) {
+  const metadata = {};
+  for (const [key, value] of Object.entries(fields)) {
+    if (nonEmptyString(value)) metadata["t3." + key] = capture(value, 256);
+  }
+  return metadata;
+}
+
 /**
  * Build the exportable units of one conversation: the root conversation (`groups` are user turns)
  * or a subagent conversation (`groups` are segments, with `context.parentConversationId` set).
@@ -618,7 +723,7 @@ function extractInvokedConversationId(body) {
  * on the full text BEFORE it is truncated, so a key straddling a truncation boundary can never
  * leave a partial key behind. Caps (UTF-8 bytes): 64 KiB for prompts, replies, thinking and tool
  * input/output, 2 KiB for error messages, subagent role/type and `truncatedFields`, 4 KiB for
- * `toolCalls`, 256 for tool span names.
+ * `toolCalls`, 256 for tool span names and T3 correlation fields.
  *
  * Deterministic IDs (sha256 prefixes of these seeds):
  *   root trace / turn span:  `turn-trace:<root>:<turnStart>` / `turn-span:<root>:<turnStart>`
@@ -629,7 +734,7 @@ function extractInvokedConversationId(body) {
  *
  * `langfuse.session.id` is always the root conversation ID. With `captureIo: false` no prompt,
  * reply, thinking, tool name/arguments/output/exit code/error text, skill name or subagent
- * instruction/role/ID is included.
+ * instruction/role/ID is included. T3 delegation metadata is sent in both modes.
  *
  * Subagent segments need an anchor (`options.anchors[segmentIndex]`, with a trace ID); segments
  * without one produce no units. The segment span's parent is the anchor's tool span
@@ -651,6 +756,7 @@ function extractInvokedConversationId(body) {
  *   workspacePaths?: string[],
  *   modelName?: string,
  *   lastUserInput?: string,
+ *   openingUserInput?: string,
  *   rootConversationId?: string,
  *   parentConversationId?: string,
  *   depth?: number,
@@ -691,6 +797,10 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
   const depth = isSubagent && Number.isInteger(context.depth) ? context.depth : 0;
   const anchors = isSubagent && Array.isArray(options.anchors) ? options.anchors : [];
   const groupList = (Array.isArray(groups) ? groups : []).filter((group) => group && Array.isArray(group.entries));
+  const worker = isSubagent ? {} : t3WorkerMetadata(groupList, context);
+  const effectiveAgentName =
+    worker.delegated && typeof agentName === "string" ? agentName.replace(/-controller$/i, "-worker") : agentName;
+  const workerMetadata = captureT3Metadata(worker, capture);
   const workspacePathsJson = JSON.stringify(Array.isArray(workspacePaths) ? workspacePaths : []);
   const sessionAttributes = { "langfuse.session.id": rootConversationId, "session.id": rootConversationId };
   const exportContext = options.exportContext && typeof options.exportContext === "object" ? options.exportContext : {};
@@ -865,7 +975,7 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
               : {}),
             ...prefixMetadata("langfuse.observation.metadata.", {
               source: "antigravity",
-              agent: agentName,
+              agent: effectiveAgentName,
               modelName: effectiveModelName,
               ...(captureIo
                 ? {
@@ -906,7 +1016,8 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
               : {}),
             ...prefixMetadata("langfuse.observation.metadata.", {
               source: "antigravity",
-              agent: agentName,
+              agent: effectiveAgentName,
+              ...workerMetadata,
               modelName: effectiveModelName,
               workspacePaths: workspacePathsJson,
               releaseStatus,
@@ -999,7 +1110,8 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
             }),
             ...io,
             ...prefixMetadata("langfuse.observation.metadata.", {
-              agent: agentName,
+              agent: effectiveAgentName,
+              ...workerMetadata,
               variant: parsedModel.variant,
               source: "antigravity",
               ...captured,
@@ -1059,7 +1171,8 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
             "langfuse.observation.status_message": statusMessage,
             ...prefixMetadata("langfuse.observation.metadata.", {
               source: "antigravity",
-              agent: agentName,
+              agent: effectiveAgentName,
+              ...captureT3Metadata(extractT3DelegationResult(tool.toolName, tool.args, parsed.body), capture),
               stepIndex: tool.stepIndex,
               plannerStepIndex: tool.plannerStepIndex,
               toolCallIndex: tool.toolCallIndex,
@@ -1096,7 +1209,7 @@ export function buildConversationUnits(groups, context = {}, options = {}) {
  * Kept for callers of the original API. `options.environment` is set as `langfuse.environment`
  * on every span, whatever `captureIo` is.
  * @param {TranscriptTurn[]} turns
- * @param {{ conversationId: string, workspacePaths?: string[], modelName?: string, lastUserInput?: string }} context
+ * @param {{ conversationId: string, workspacePaths?: string[], modelName?: string, lastUserInput?: string, openingUserInput?: string }} context
  * @param {{
  *   traceName?: string,
  *   turnSpanName?: string,
